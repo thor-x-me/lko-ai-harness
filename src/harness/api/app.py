@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -9,7 +11,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
@@ -18,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from harness.agent import (
     AgentRuntime,
     ApprovalPending,
+    Event,
     NothingPending,
     RunResult,
     SessionBusy,
@@ -179,6 +182,75 @@ async def approve(
     rt: AgentRuntime = Depends(runtime),
 ) -> s.RunOut:
     return _run_out(await rt.resume(who, session.id, body.approved))
+
+
+# --- Streaming -----------------------------------------------------------------
+# Server-sent events; the event types are documented in harness/agent/events.py.
+
+HEARTBEAT_SECONDS = 15.0
+
+
+async def _sse(events: AsyncIterator[Event]) -> StreamingResponse:
+    # Pull the first event here: refusals (busy, approval pending, nothing pending)
+    # raise before it, and become ordinary HTTP errors instead of a broken stream.
+    first = await anext(events)
+    queue: asyncio.Queue[Event | None] = asyncio.Queue()
+
+    async def produce() -> None:
+        try:
+            async for event in events:
+                await queue.put(event)
+        finally:
+            await queue.put(None)
+
+    async def body() -> AsyncIterator[str]:
+        # The run lives in its own task so the response can send heartbeats while a
+        # tool runs; proxies drop idle connections. Disconnecting cancels the run.
+        task = asyncio.create_task(produce())
+        try:
+            yield first.sse()
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), HEARTBEAT_SECONDS)
+                except TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                if event is None:
+                    break
+                yield event.sse()
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    return StreamingResponse(
+        body(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/sessions/{session_id}/messages/stream", response_class=StreamingResponse)
+async def send_message_stream(
+    body: s.MessageIn,
+    session: AgentSession = Depends(own_session),
+    who: Identity = Depends(current_identity),
+    rt: AgentRuntime = Depends(runtime),
+) -> StreamingResponse:
+    """Like POST /messages, as server-sent events: text and thinking deltas, tool
+    calls and results, approval requests, then `done` or `error`."""
+    return await _sse(rt.stream(who, session.id, body.text))
+
+
+@app.post("/sessions/{session_id}/approval/stream", response_class=StreamingResponse)
+async def approve_stream(
+    body: s.ApprovalIn,
+    session: AgentSession = Depends(own_session),
+    who: Identity = Depends(current_identity),
+    rt: AgentRuntime = Depends(runtime),
+) -> StreamingResponse:
+    """Like POST /approval, as server-sent events."""
+    return await _sse(rt.stream_resume(who, session.id, body.approved))
 
 
 @app.put("/credentials", status_code=204)

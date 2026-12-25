@@ -39,6 +39,8 @@ The request path is: API/CLI → `identity.current_identity` → `AgentRuntime` 
 
 **Human approval** happens in the `approve` node (agent → approve → tools), never in `guarded`: LangGraph re-runs a node from the top on resume, so an `interrupt()` inside the tools node would re-run tool calls that already ran. `approve` has no side effects. It calls `interrupt()` once per risky call, so a run pauses on one approval at a time, and it stores the answers in `AgentState.approvals`. `guarded` applies them (no answer counts as a no) and writes the audit row. A paused run returns `pending_approval` (from the `__interrupt__` key). `AgentRuntime.resume` sends `Command(resume={"approved": bool})`. `send` raises `ApprovalPending` while a session is paused, and `resume` raises `NothingPending` when it isn't (both 409). Hitting the step limit raises `StepLimitReached` (422). The `agent` node passes the history through `close_tool_calls`, so a run that died between the model and the tools (crash, cancel) can't break the session.
 
+**Streaming** (`AgentRuntime.stream` / `stream_resume`, `agent/events.py`). The same runs as `send`/`resume`, as typed `Event`s built from `graph.astream(stream_mode=["messages", "updates"])`: text and reasoning deltas come from `messages` (agent node only), while tool calls, tool results and interrupts come from `updates`, because streamed tool-call arguments arrive in fragments. Refusals raise before the first event (`run_started`); after it, failures become an `error` event through `classify_error`, which passes provider messages through and keeps unknown exceptions generic. `api/app.py::_sse` pulls the first event before returning the response, so refusals stay HTTP 409s. It runs the rest in a task feeding a queue, so it can send heartbeats, and cancels that task on disconnect. A new event type goes in the `events.py` docstring, `_step_events`/`_deltas`, the CLI `render` and the README table.
+
 **Per-run context vs. checkpointed state.** `AgentContext` (user, session, is_admin, grants) is passed as `context=` on every invoke/resume and is not saved. Conversation messages are checkpointed by `langgraph-checkpoint-postgres`, with thread_id = `AgentSession.id`. Grants are loaded fresh on each run.
 
 **Storage.** App tables live in `storage/models.py` and are managed by Alembic. Primary keys use Postgres 18's `uuidv7()`, so PG ≥ 18 is required. LangGraph owns its `checkpoint*` tables (created by `checkpointer.setup()` at startup). `migrations/env.py` excludes them from autogenerate; don't add them to models or migrations. Constraint names follow the `NAMING` convention; `PUT /credentials` upserts on `uq_credentials_user_id`.
@@ -61,11 +63,13 @@ The request path is: API/CLI → `identity.current_identity` → `AgentRuntime` 
 ## Testing notes
 
 - Tests use the real dev database through the global `SessionLocal`, so pytest-asyncio runs one session-scoped event loop (set in `pyproject.toml`). Don't add per-test loops, or asyncpg connections break.
+- `tests/test_streaming.py` uses `StreamingFake`, a chat model that really streams (reasoning, text, tool-call chunks), for event tests. The `user` fixture is in `tests/conftest.py`.
 - `tests/test_agent.py` drives the real graph with `ScriptedRouter` (a stand-in for `ModelRouter`: `with_tools`, `primary_id`, `cost`) and `InMemorySaver`. Use that pattern for agent behaviour tests instead of calling real models.
 
 ## Known gaps
 
 - No Web UI yet; only the API and CLI.
+- A stream ends when its client disconnects (the run is cancelled). There's no reconnecting to a run that's still going.
 - `check_url` resolves the host when a server is added and when it is loaded, but every tool call connects again. DNS rebinding between those steps isn't blocked.
 - The tool cache is in-process, so each worker loads a user's servers separately. An OAuth flow for MCP servers isn't implemented: only static headers and credentials.
 - The per-session run lock is in-process. With several workers, two runs on one session can still overlap unless a session always goes to the same worker.

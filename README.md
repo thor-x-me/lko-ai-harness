@@ -67,7 +67,27 @@ Other commands: `uv run harness chat` (terminal chat as admin), `uv run harness 
   checked again at execution against the grant's argument rules (e.g. `{"repo": ["my-org/*"]}`).
   Admins bypass grants.
 - Tools matching `approval.require_for` pause the run (LangGraph `interrupt`). The API returns
-  `pending_approval`; resume with `POST /sessions/{id}/approval {"approved": true}`.
+  `pending_approval`; resume with `POST /sessions/{id}/approval {"approved": true}`. Several
+  risky calls in one turn are asked one at a time. While a session is paused, new messages get
+  a 409 that lists what is pending.
+- Streaming: `POST /sessions/{id}/messages/stream` and `POST /sessions/{id}/approval/stream`
+  take the same bodies and return server-sent events:
+
+  | event | data |
+  |---|---|
+  | `run_started` | `{session_id}` |
+  | `thinking_delta` / `text_delta` | `{text}`, as the model produces it |
+  | `tool_call` | `{tool_call_id, tool, args}` (`tool` is `server.tool`) |
+  | `tool_result` | `{tool_call_id, tool, status: success\|error, content}` |
+  | `approval_required` | `{tool_call_id, tool, args}`; answer at `/approval/stream` |
+  | `error` | `{code, message, retryable}`; the run stopped |
+  | `done` | `{status: completed\|paused, reply, usage}` |
+
+  Every stream ends with one `done` or `error`. A failed tool is a `tool_result` with status
+  `error`, not an `error` event. Refusals (session busy, approval pending) are HTTP 409s before
+  the stream starts. `: ping` comments keep idle connections open, and disconnecting cancels
+  the run. Try it with `curl -N -X POST localhost:8000/sessions/<id>/messages/stream
+  -H 'content-type: application/json' -d '{"text": "hi"}'`.
 - Conversation state is checkpointed in Postgres by `langgraph-checkpoint-postgres`, which
   manages its own `checkpoint*` tables (created on startup, excluded from Alembic).
 - MCP servers, per user:

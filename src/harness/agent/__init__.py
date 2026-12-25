@@ -1,3 +1,4 @@
+from harness.agent.events import Event
 from harness.agent.graph import AgentContext, build_graph
 from harness.agent.runtime import (
     AgentRuntime,
@@ -12,6 +13,7 @@ __all__ = [
     "AgentContext",
     "AgentRuntime",
     "ApprovalPending",
+    "Event",
     "NothingPending",
     "RunResult",
     "SessionBusy",

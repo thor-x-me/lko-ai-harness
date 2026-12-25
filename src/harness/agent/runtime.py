@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import weakref
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
 
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
+from harness.agent.events import Event, classify_error, error_event
 from harness.agent.graph import AgentContext
 from harness.identity import Identity
 from harness.policy import PolicyGate
@@ -96,9 +99,9 @@ class AgentRuntime:
         state = await self.graph.aget_state(self._config(session_id))
         return [i.value for i in state.interrupts]
 
-    async def _run(
-        self, payload: Any, who: Identity, session_id: UUID, *, resuming: bool
-    ) -> RunResult:
+    @asynccontextmanager
+    async def _session_run(self, session_id: UUID, *, resuming: bool) -> AsyncIterator[None]:
+        """Hold the session's run lock and check it is in the right state to run."""
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         if lock.locked():
             raise SessionBusy(str(session_id))
@@ -110,6 +113,12 @@ class AgentRuntime:
                 raise ApprovalPending(pending)
             if resuming and not pending:
                 raise NothingPending(str(session_id))
+            yield
+
+    async def _run(
+        self, payload: Any, who: Identity, session_id: UUID, *, resuming: bool
+    ) -> RunResult:
+        async with self._session_run(session_id, resuming=resuming):
             try:
                 out = await self.graph.ainvoke(
                     payload,
@@ -129,3 +138,105 @@ class AgentRuntime:
         return await self._run(
             Command(resume={"approved": approved}), who, session_id, resuming=True
         )
+
+    # --- Streaming ------------------------------------------------------------------
+    # Same runs as send/resume, as typed events (see agent/events.py). Refusals
+    # (SessionBusy, ApprovalPending, NothingPending) raise before the first event,
+    # so a caller can turn them into an HTTP error; anything after `run_started`
+    # arrives as an `error` event instead. Closing the iterator cancels the run.
+
+    def stream(self, who: Identity, session_id: UUID, text: str) -> AsyncIterator[Event]:
+        return self._stream({"messages": [HumanMessage(text)]}, who, session_id, resuming=False)
+
+    def stream_resume(
+        self, who: Identity, session_id: UUID, approved: bool
+    ) -> AsyncIterator[Event]:
+        return self._stream(Command(resume={"approved": approved}), who, session_id, resuming=True)
+
+    async def _stream(
+        self, payload: Any, who: Identity, session_id: UUID, *, resuming: bool
+    ) -> AsyncIterator[Event]:
+        async with self._session_run(session_id, resuming=resuming):
+            ctx = await self._context(who, session_id)
+            config = self._config(session_id)
+            yield Event("run_started", {"session_id": str(session_id)})
+
+            canonical = {name: t.id for name, t in ctx.tools.items()}
+            usage = {"input_tokens": 0, "output_tokens": 0}
+            paused: list[dict[str, Any]] = []
+            try:
+                async for mode, item in self.graph.astream(
+                    payload, config=config, context=ctx, stream_mode=["messages", "updates"]
+                ):
+                    if mode == "messages":
+                        for event in _deltas(*item):
+                            yield event
+                        continue
+                    for node, update in item.items():
+                        if node == "__interrupt__":
+                            for interrupt in update:
+                                paused.append(interrupt.value)
+                                yield Event("approval_required", interrupt.value)
+                        elif isinstance(update, dict):
+                            for msg in update.get("messages", []):
+                                for event in _step_events(msg, canonical, usage):
+                                    yield event
+            except GraphRecursionError:
+                yield error_event("step_limit", "send another message to continue")
+                return
+            except Exception as exc:  # noqa: BLE001 - reported to the client as an event
+                yield classify_error(exc)
+                return
+
+            state = await self.graph.aget_state(config)
+            reply = RunResult(state.values.get("messages", []), paused).reply
+            yield Event(
+                "done",
+                {"status": "paused" if paused else "completed", "reply": reply, "usage": usage},
+            )
+
+
+def _deltas(msg: BaseMessage, meta: dict[str, Any]) -> list[Event]:
+    """Text and reasoning from the model as it streams. Tool calls are reported whole,
+    from the step's update, because streamed tool-call arguments arrive in fragments."""
+    if meta.get("langgraph_node") != "agent" or not isinstance(msg, AIMessage):
+        return []
+    events = []
+    for block in msg.content_blocks:
+        kind = block.get("type")
+        if kind == "text" and block.get("text"):
+            events.append(Event("text_delta", {"text": block["text"]}))
+        elif kind == "reasoning" and block.get("reasoning"):
+            events.append(Event("thinking_delta", {"text": block["reasoning"]}))
+    return events
+
+
+def _step_events(msg: BaseMessage, canonical: dict[str, str], usage: dict[str, int]) -> list[Event]:
+    """Tool calls from a finished model turn, and results from the tools step."""
+    if isinstance(msg, AIMessage):
+        for key in usage:
+            usage[key] += (msg.usage_metadata or {}).get(key, 0)
+        return [
+            Event(
+                "tool_call",
+                {
+                    "tool_call_id": c["id"],
+                    "tool": canonical.get(c["name"], c["name"]),
+                    "args": c["args"],
+                },
+            )
+            for c in msg.tool_calls
+        ]
+    if isinstance(msg, ToolMessage):
+        return [
+            Event(
+                "tool_result",
+                {
+                    "tool_call_id": msg.tool_call_id,
+                    "tool": canonical.get(msg.name or "", msg.name),
+                    "status": msg.status,
+                    "content": msg.text,
+                },
+            )
+        ]
+    return []

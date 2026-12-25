@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
 from harness.agent import (
     AgentRuntime,
@@ -18,9 +18,8 @@ from harness.agent import (
 )
 from harness.config import AgentConfig, HarnessConfig
 from harness.db import SessionLocal
-from harness.identity import Identity
 from harness.policy import PolicyGate
-from harness.storage import AgentSession, AuditLog, User
+from harness.storage import AuditLog
 from harness.tools import ToolRegistry
 from harness.tools.mcp import McpTools
 
@@ -65,22 +64,6 @@ class ScriptedRouter:
 
 def call(name: str, **args) -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": uuid.uuid4().hex}])
-
-
-@pytest.fixture
-async def user():
-    async with SessionLocal() as db:
-        u = User(username=f"test-{uuid.uuid4().hex[:8]}", is_admin=False)
-        db.add(u)
-        await db.commit()
-        s = AgentSession(user_id=u.id)
-        db.add(s)
-        await db.commit()
-    yield Identity(user_id=u.id, username=u.username, is_admin=False), s.id
-    async with SessionLocal() as db:
-        await db.execute(delete(AuditLog).where(AuditLog.user_id == u.id))
-        await db.execute(delete(User).where(User.id == u.id))
-        await db.commit()
 
 
 def make_runtime(script, access_control=False, max_steps=10):

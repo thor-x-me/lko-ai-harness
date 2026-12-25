@@ -48,7 +48,6 @@ def chat(session: str | None = typer.Option(None, help="Resume an existing sessi
     """Chat with the agent in the terminal, as the built-in admin user."""
 
     async def main() -> None:
-        from harness.agent import StepLimitReached
         from harness.bootstrap import build_harness
         from harness.db import SessionLocal
         from harness.identity import Identity, ensure_admin
@@ -73,9 +72,7 @@ def chat(session: str | None = typer.Option(None, help="Resume an existing sessi
                 while pending:
                     req = pending[0]
                     ok = typer.confirm(f"approve {req['tool']} {req['args']}?")
-                    result = await h.runtime.resume(who, session_id, ok)
-                    pending = result.pending_approval
-                typer.echo(f"agent> {result.reply}")
+                    pending = await render(h.runtime.stream_resume(who, session_id, ok))
 
             # A resumed session may have been left paused on an approval.
             if pending := await h.runtime.pending_approval(session_id):
@@ -86,19 +83,57 @@ def chat(session: str | None = typer.Option(None, help="Resume an existing sessi
                     text = (await asyncio.to_thread(input, "you> ")).strip()
                 except EOFError:
                     break
-                if not text:
-                    continue
-                try:
-                    result = await h.runtime.send(who, session_id, text)
-                except StepLimitReached:
-                    typer.echo("agent> (stopped: step limit reached; send a message to continue)")
-                    continue
-                if result.pending_approval:
-                    await answer(result.pending_approval)
-                else:
-                    typer.echo(f"agent> {result.reply}")
+                if text:
+                    await answer(await render(h.runtime.stream(who, session_id, text)))
 
     asyncio.run(main())
+
+
+async def render(events) -> list[dict]:
+    """Print a run's events as they arrive; return the approvals it paused on."""
+    pending: list[dict] = []
+    mode = None  # "text" or "thinking", to start a new line when the kind changes
+
+    def start(kind: str) -> None:
+        nonlocal mode
+        if mode != kind:
+            typer.echo("\n" if mode else "", nl=False)
+            typer.echo(
+                "agent> " if kind == "text" else typer.style("thinking> ", dim=True), nl=False
+            )
+            mode = kind
+
+    def line(text: str, **style) -> None:
+        nonlocal mode
+        if mode:
+            typer.echo()
+            mode = None
+        typer.echo(typer.style(text, **style))
+
+    async for e in events:
+        d = e.data
+        match e.type:
+            case "text_delta":
+                start("text")
+                typer.echo(d["text"], nl=False)
+            case "thinking_delta":
+                start("thinking")
+                typer.echo(typer.style(d["text"], dim=True), nl=False)
+            case "tool_call":
+                line(f"  -> {d['tool']} {d['args']}", fg="cyan")
+            case "tool_result":
+                content = d["content"] if len(d["content"]) <= 300 else d["content"][:300] + "..."
+                ok = d["status"] != "error"
+                line(f"  <- {d['tool']}: {content}", fg="green" if ok else "red")
+            case "approval_required":
+                pending.append(d)
+            case "error":
+                hint = " (retrying may help)" if d["retryable"] else ""
+                line(f"error [{d['code']}]: {d['message']}{hint}", fg="red", bold=True)
+            case "done":
+                if mode:
+                    typer.echo()
+    return pending
 
 
 if __name__ == "__main__":
