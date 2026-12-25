@@ -95,9 +95,15 @@ Run the tests with `uv run pytest` (needs the database running).
 - Conversation state is checkpointed in Postgres by `langgraph-checkpoint-postgres`, which
   manages its own `checkpoint*` tables (created on startup, excluded from Alembic).
 - MCP servers, per user:
-  - `GET /mcp/catalog` lists catalog servers and whether you're connected.
+  - `GET /mcp/catalog` lists catalog servers, whether you're connected, and whether that is
+    through a shared credential (`uses_shared_credentials`) rather than your own.
   - `PUT /mcp/catalog/{key}/credentials {"values": {"GITHUB_TOKEN": "..."}}` connects one with
     your own credentials. It is tested first, and `DELETE` disconnects it.
+  - Without your own, a catalog credential falls back to a shared one an admin set with
+    `PUT /admin/credentials/{name} {"value": "..."}` (`GET` lists names, `DELETE` removes).
+    With `multi_user` off it then falls back to the environment variable of that name. With
+    `multi_user` on the environment is ignored (the server logs which variables), so one
+    operator token in `.env` can't make every user act as that account.
   - `POST /mcp/servers {"name", "url", "transport", "headers"}` adds your own remote server. It
     is tested first, and its headers are stored encrypted. Only you see its tools.
   - `GET`/`PATCH`/`DELETE /mcp/servers[/{name}]` manage your servers.
@@ -109,6 +115,7 @@ Run the tests with `uv run pytest` (needs the database running).
     but they can still list and delete them. `GET /me` says whether you may add servers
     (`may_add_mcp_servers`), so a client knows whether to offer it.
 - Admin endpoints: `GET /admin/users`, `POST /admin/users`, `PATCH /admin/users/{id}`
-  (`is_admin`, `can_add_mcp_servers`) and `POST /admin/grants`.
+  (`is_admin`, `can_add_mcp_servers`), `GET`/`PUT`/`DELETE /admin/credentials[/{name}]` and
+  `POST /admin/grants`.
 - Every tool decision goes to `audit_log`; every model call goes to `usage` (tokens, and cost if
   `models.pricing` lists the model).

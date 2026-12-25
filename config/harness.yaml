@@ -40,8 +40,10 @@ models:
 # langchain-mcp-adapters connection format, plus optional title/description.
 # - No ${cred:NAME} in the entry: shared. Loaded at startup, every user gets it.
 # - With ${cred:NAME}: per-user. Each user connects with their own credential NAME
-#   (PUT /mcp/catalog/{key}/credentials). Falls back to a shared credential row,
-#   then to the environment variable NAME. Unset it in .env to make users bring their own.
+#   (PUT /mcp/catalog/{key}/credentials). Falls back to a shared credential an admin
+#   set (PUT /admin/credentials/{name}), then, with multi_user off only, to the
+#   environment variable NAME. With multi_user on the environment is never used, so
+#   one operator token in .env can't make every user act as that account.
 mcp_servers:
   github:
     title: GitHub

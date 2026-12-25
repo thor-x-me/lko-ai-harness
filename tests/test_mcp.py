@@ -84,10 +84,10 @@ async def shared_cleanup(cred_name):
         await db.commit()
 
 
-def make_cfg(cred_name="TOKEN", access_control=False, **custom) -> HarnessConfig:
+def make_cfg(cred_name="TOKEN", access_control=False, multi_user=False, **custom) -> HarnessConfig:
     return HarnessConfig.model_validate(
         {
-            "switches": {"access_control": access_control},
+            "switches": {"access_control": access_control, "multi_user": multi_user},
             "models": {"default": "fake/model"},
             "mcp_servers": {
                 "shared": {"transport": "streamable_http", "url": PUBLIC_URL},
@@ -205,6 +205,42 @@ async def test_catalog_credentials_user_beats_shared_beats_env(
         await db.commit()
     await mcp.tools_for(user.id, own_servers=True)
     assert loads[-1][1]["headers"] == {"Authorization": "Bearer mine"}
+
+
+async def test_multi_user_ignores_env_credentials_but_uses_shared_ones(
+    user, cred_name, shared_cleanup, loads, monkeypatch, caplog
+):
+    monkeypatch.setenv(cred_name, "operator-token")
+    with caplog.at_level("WARNING", logger="harness.tools.mcp"):
+        mcp = McpTools(ToolRegistry(), make_cfg(cred_name, multi_user=True), SessionLocal)
+    assert cred_name in caplog.text and "not used" in caplog.text
+    assert mcp.ignored_env_credentials() == [cred_name]
+
+    # The operator's token in the environment does not connect anyone.
+    assert "svc.search" not in ids(await mcp.tools_for(user.id, own_servers=True))
+    async with SessionLocal() as db:
+        assert await mcp.resolve_credentials(db, user.id, {cred_name}) == {}
+
+    # A shared credential, set on purpose by an admin, does.
+    async with SessionLocal() as db:
+        db.add(Credential(user_id=None, name=cred_name, ciphertext=encrypt("shared")))
+        await db.commit()
+    assert "svc.search" in ids(await mcp.tools_for(user.id, own_servers=True))
+    assert loads[-1][1]["headers"] == {"Authorization": "Bearer shared"}
+
+    # The user's own beats it.
+    async with SessionLocal() as db:
+        db.add(Credential(user_id=user.id, name=cred_name, ciphertext=encrypt("mine")))
+        await db.commit()
+        assert await mcp.resolve_credentials(db, user.id, {cred_name}) == {
+            cred_name: ("mine", "own")
+        }
+
+
+def test_single_user_reports_no_ignored_env_credentials(cred_name, monkeypatch):
+    monkeypatch.setenv(cred_name, "token")
+    mcp = McpTools(ToolRegistry(), make_cfg(cred_name), SessionLocal)
+    assert mcp.ignored_env_credentials() == []
 
 
 async def test_users_own_servers_are_private_cached_and_filtered(user, loads):
@@ -457,6 +493,7 @@ async def test_api_connect_and_disconnect_catalog_server(client, cred_name, load
         "description": "per-user service",
         "credentials": [cred_name],
         "connected": False,
+        "uses_shared_credentials": False,
     }
 
     assert (
@@ -560,3 +597,34 @@ async def test_admin_user_endpoints(locked, user):
         async with SessionLocal() as db:
             await db.execute(delete(User).where(User.username == name))
             await db.commit()
+
+
+async def test_admin_shares_a_credential_and_catalog_says_so(
+    locked, user, cred_name, shared_cleanup
+):
+    def svc(entries):
+        return {e["key"]: e for e in entries}["svc"]
+
+    assert svc((await locked.get("/mcp/catalog")).json())["connected"] is False
+    assert (
+        await locked.put(f"/admin/credentials/{cred_name}", json={"value": "x"})
+    ).status_code == 403
+
+    locked.as_admin[0] = True
+    r = await locked.put(f"/admin/credentials/{cred_name}", json={"value": "team-token"})
+    assert r.status_code == 204
+    assert cred_name in (await locked.get("/admin/credentials")).json()
+    locked.as_admin[0] = False
+
+    entry = svc((await locked.get("/mcp/catalog")).json())
+    assert entry["connected"] is True and entry["uses_shared_credentials"] is True
+
+    # Connecting with their own credential: no longer shared.
+    r = await locked.put("/mcp/catalog/svc/credentials", json={"values": {cred_name: "mine"}})
+    assert r.status_code == 200
+    entry = svc((await locked.get("/mcp/catalog")).json())
+    assert entry["connected"] is True and entry["uses_shared_credentials"] is False
+
+    locked.as_admin[0] = True
+    assert (await locked.delete(f"/admin/credentials/{cred_name}")).status_code == 204
+    assert (await locked.delete(f"/admin/credentials/{cred_name}")).status_code == 404

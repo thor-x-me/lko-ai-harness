@@ -6,8 +6,13 @@ connection, plus optional `title` and `description` for listing. Two kinds:
 - shared: no `${cred:NAME}` in it. Loaded once at startup into the ToolRegistry;
   every user gets its tools.
 - per-user: has `${cred:NAME}` placeholders. For each run they are filled from
-  the user's credential NAME, else the shared credential (user_id NULL), else the
-  environment variable NAME. A user is connected once every placeholder resolves.
+  the user's credential NAME, else the shared credential (user_id NULL, set with
+  PUT /admin/credentials/{name}), else, with multi_user off only, the environment
+  variable NAME. A user is connected once every placeholder resolves.
+
+  With multi_user on, the environment fallback is ignored: one operator token in
+  .env would otherwise let every user act as that account. Sharing a credential
+  with everyone is then a deliberate admin action (the shared row).
 
 Custom (`user_mcp_servers` table): remote servers (streamable_http/sse) a user
 added; only that user's runs see them. URLs must resolve to public addresses
@@ -153,6 +158,25 @@ class McpTools:
         self.sessionmaker = sessionmaker
         self.catalog = parse_catalog(cfg.mcp_servers)
         self._cache: dict[tuple[UUID, str, str], _Cached] = {}
+        if ignored := self.ignored_env_credentials():
+            log.warning(
+                "multi_user is on, so these environment variables are not used as MCP "
+                "credentials: %s. Users connect with their own, or an admin shares one "
+                "with PUT /admin/credentials/{name}.",
+                ", ".join(ignored),
+            )
+
+    @property
+    def env_fallback(self) -> bool:
+        """Fill missing credentials from the environment? Only for a single user."""
+        return not self.cfg.switches.multi_user
+
+    def ignored_env_credentials(self) -> list[str]:
+        """Catalog credential names set in the environment but ignored (multi_user on)."""
+        if self.env_fallback:
+            return []
+        names = {n for e in self.catalog.values() for n in e.credentials}
+        return sorted(n for n in names if os.environ.get(n))
 
     def shared_connections(self) -> dict[str, dict[str, Any]]:
         """Catalog entries every user shares; bootstrap loads these into the registry."""
@@ -161,11 +185,12 @@ class McpTools:
     def reserved(self, name: str) -> bool:
         return name == "local" or name in self.catalog
 
-    async def credentials(
+    async def resolve_credentials(
         self, db: AsyncSession, user_id: UUID, names: set[str] | tuple[str, ...]
-    ) -> dict[str, str]:
-        """Resolve credential names: the user's own, else shared (user_id NULL), else env."""
-        found: dict[str, str] = {}
+    ) -> dict[str, tuple[str, str]]:
+        """name -> (value, source) for each name that resolves. Source is "own",
+        "shared" (user_id NULL) or "env" (multi_user off only), in that order."""
+        found: dict[str, tuple[str, str]] = {}
         if names:
             rows = await db.scalars(
                 select(Credential).where(
@@ -175,11 +200,20 @@ class McpTools:
             )
             # Shared rows first, so the user's own row overwrites them.
             for row in sorted(rows, key=lambda r: r.user_id is not None):
-                found[row.name] = decrypt(row.ciphertext)
-        for name in names:
-            if name not in found and os.environ.get(name):
-                found[name] = os.environ[name]
+                source = "shared" if row.user_id is None else "own"
+                found[row.name] = (decrypt(row.ciphertext), source)
+        if self.env_fallback:
+            for name in names:
+                if name not in found and os.environ.get(name):
+                    found[name] = (os.environ[name], "env")
         return found
+
+    async def credentials(
+        self, db: AsyncSession, user_id: UUID, names: set[str] | tuple[str, ...]
+    ) -> dict[str, str]:
+        """Resolved credential values by name (see resolve_credentials)."""
+        resolved = await self.resolve_credentials(db, user_id, names)
+        return {name: value for name, (value, _) in resolved.items()}
 
     async def connections_for(
         self, user_id: UUID, *, own_servers: bool

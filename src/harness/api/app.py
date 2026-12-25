@@ -292,7 +292,7 @@ async def put_credential(
     await db.commit()
 
 
-async def _upsert_credential(db: AsyncSession, user_id: UUID, name: str, value: str) -> None:
+async def _upsert_credential(db: AsyncSession, user_id: UUID | None, name: str, value: str) -> None:
     stmt = insert(Credential).values(user_id=user_id, name=name, ciphertext=encrypt(value))
     stmt = stmt.on_conflict_do_update(
         constraint="uq_credentials_user_id", set_={"ciphertext": stmt.excluded.ciphertext}
@@ -327,7 +327,7 @@ async def mcp_catalog(
 ) -> list[s.McpCatalogOut]:
     names = {n for e in h.mcp.catalog.values() for n in e.credentials}
     async with SessionLocal() as db:
-        have = await h.mcp.credentials(db, who.user_id, names)
+        have = await h.mcp.resolve_credentials(db, who.user_id, names)
     return [
         s.McpCatalogOut(
             key=e.key,
@@ -335,6 +335,9 @@ async def mcp_catalog(
             description=e.description,
             credentials=list(e.credentials),
             connected=all(n in have for n in e.credentials),
+            uses_shared_credentials=any(
+                have.get(n, ("", "own"))[1] != "own" for n in e.credentials
+            ),
         )
         for e in h.mcp.catalog.values()
     ]
@@ -583,6 +586,38 @@ async def update_user(
         user.can_add_mcp_servers = body.can_add_mcp_servers
     await db.commit()
     return _user_out(user)
+
+
+# Shared credentials (user_id NULL): every user without their own credential of that
+# name uses this one, so their calls act as this account. With multi_user on this is
+# the only way to share one; the environment fallback is single-user only.
+
+
+@app.get("/admin/credentials", response_model=list[str], dependencies=[Depends(require_admin)])
+async def list_shared_credentials(db: AsyncSession = Depends(get_db)) -> list[str]:
+    """Names of shared credentials (values are never returned)."""
+    rows = await db.scalars(
+        select(Credential.name).where(Credential.user_id.is_(None)).order_by(Credential.name)
+    )
+    return list(rows)
+
+
+@app.put("/admin/credentials/{name}", status_code=204, dependencies=[Depends(require_admin)])
+async def put_shared_credential(
+    name: str, body: s.SharedCredentialIn, db: AsyncSession = Depends(get_db)
+) -> None:
+    await _upsert_credential(db, None, name, body.value)
+    await db.commit()
+
+
+@app.delete("/admin/credentials/{name}", status_code=204, dependencies=[Depends(require_admin)])
+async def delete_shared_credential(name: str, db: AsyncSession = Depends(get_db)) -> None:
+    result = await db.execute(
+        delete(Credential).where(Credential.user_id.is_(None), Credential.name == name)
+    )
+    if not result.rowcount:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such shared credential")
+    await db.commit()
 
 
 @app.post("/admin/grants", status_code=201, dependencies=[Depends(require_admin)])

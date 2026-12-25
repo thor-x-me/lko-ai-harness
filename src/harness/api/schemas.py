@@ -94,12 +94,19 @@ class CredentialIn(BaseModel):
     value: str
 
 
+class SharedCredentialIn(BaseModel):
+    value: str
+
+
 class McpCatalogOut(BaseModel):
     key: str
     title: str
     description: str
     credentials: list[str]  # names the user supplies to connect; empty = shared by everyone
     connected: bool
+    # Connected through a credential that isn't the user's own (shared by an admin, or
+    # the environment in single-user mode): calls act as that account, not the user.
+    uses_shared_credentials: bool
 
 
 class McpCredentialsIn(BaseModel):
