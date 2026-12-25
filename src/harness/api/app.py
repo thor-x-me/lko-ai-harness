@@ -164,6 +164,23 @@ async def list_sessions(
     return [s.SessionOut(id=r.id, title=r.title) for r in rows]
 
 
+@app.get("/sessions/{session_id}/messages", response_model=s.HistoryOut)
+async def session_history(
+    session: AgentSession = Depends(own_session), rt: AgentRuntime = Depends(runtime)
+) -> s.HistoryOut:
+    """The conversation so far, in the stream's event shapes (whole, not deltas), so a
+    client can rebuild the chat after a reload. `status` says whether a run is going
+    (`running`) or waiting on `pending_approval` (`paused`)."""
+    status_, items = await rt.history(session.id)
+    return s.HistoryOut(
+        session_id=session.id,
+        title=session.title,
+        status=status_,
+        pending_approval=[e.data for e in items if e.type == "approval_required"],
+        items=[s.EventOut(type=e.type, data=e.data) for e in items],
+    )
+
+
 @app.post("/sessions/{session_id}/messages", response_model=s.RunOut)
 async def send_message(
     body: s.MessageIn,

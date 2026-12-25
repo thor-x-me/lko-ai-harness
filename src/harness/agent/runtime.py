@@ -18,7 +18,7 @@ from harness.agent.events import Event, classify_error, error_event
 from harness.agent.graph import AgentContext
 from harness.identity import Identity
 from harness.policy import PolicyGate
-from harness.tools import RegisteredTool
+from harness.tools import RegisteredTool, canonical_id
 
 
 @dataclass
@@ -99,6 +99,27 @@ class AgentRuntime:
         state = await self.graph.aget_state(self._config(session_id))
         return [i.value for i in state.interrupts]
 
+    def is_running(self, session_id: UUID) -> bool:
+        lock = self._locks.get(session_id)
+        return lock is not None and lock.locked()
+
+    async def history(self, session_id: UUID) -> tuple[str, list[Event]]:
+        """The saved conversation as events: (status, items).
+
+        Items use the stream's shapes, whole instead of as deltas: user_message,
+        thinking, text, tool_call, tool_result, and approval_required at the end when
+        the session is paused. Status is running, paused or idle. A run in progress
+        shows what it has saved so far (each finished step).
+        """
+        state = await self.graph.aget_state(self._config(session_id))
+        items: list[Event] = []
+        for msg in state.values.get("messages", []):
+            items.extend(_history_events(msg))
+        pending = [i.value for i in state.interrupts]
+        items.extend(Event("approval_required", p) for p in pending)
+        status = "running" if self.is_running(session_id) else "paused" if pending else "idle"
+        return status, items
+
     @asynccontextmanager
     async def _session_run(self, session_id: UUID, *, resuming: bool) -> AsyncIterator[None]:
         """Hold the session's run lock and check it is in the right state to run."""
@@ -161,7 +182,6 @@ class AgentRuntime:
             config = self._config(session_id)
             yield Event("run_started", {"session_id": str(session_id)})
 
-            canonical = {name: t.id for name, t in ctx.tools.items()}
             usage = {"input_tokens": 0, "output_tokens": 0}
             paused: list[dict[str, Any]] = []
             try:
@@ -179,7 +199,7 @@ class AgentRuntime:
                                 yield Event("approval_required", interrupt.value)
                         elif isinstance(update, dict):
                             for msg in update.get("messages", []):
-                                for event in _step_events(msg, canonical, usage):
+                                for event in _step_events(msg, usage):
                                     yield event
             except GraphRecursionError:
                 yield error_event("step_limit", "send another message to continue")
@@ -211,17 +231,31 @@ def _deltas(msg: BaseMessage, meta: dict[str, Any]) -> list[Event]:
     return events
 
 
-def _step_events(msg: BaseMessage, canonical: dict[str, str], usage: dict[str, int]) -> list[Event]:
+def _history_events(msg: BaseMessage) -> list[Event]:
+    if isinstance(msg, HumanMessage):
+        return [Event("user_message", {"text": msg.text})]
+    events = []
+    if isinstance(msg, AIMessage):
+        for block in msg.content_blocks:
+            kind = block.get("type")
+            if kind == "reasoning" and block.get("reasoning"):
+                events.append(Event("thinking", {"text": block["reasoning"]}))
+            elif kind == "text" and block.get("text"):
+                events.append(Event("text", {"text": block["text"]}))
+    return events + _step_events(msg)
+
+
+def _step_events(msg: BaseMessage, usage: dict[str, int] | None = None) -> list[Event]:
     """Tool calls from a finished model turn, and results from the tools step."""
     if isinstance(msg, AIMessage):
-        for key in usage:
+        for key in usage or {}:
             usage[key] += (msg.usage_metadata or {}).get(key, 0)
         return [
             Event(
                 "tool_call",
                 {
                     "tool_call_id": c["id"],
-                    "tool": canonical.get(c["name"], c["name"]),
+                    "tool": canonical_id(c["name"]),
                     "args": c["args"],
                 },
             )
@@ -233,7 +267,7 @@ def _step_events(msg: BaseMessage, canonical: dict[str, str], usage: dict[str, i
                 "tool_result",
                 {
                     "tool_call_id": msg.tool_call_id,
-                    "tool": canonical.get(msg.name or "", msg.name),
+                    "tool": canonical_id(msg.name or ""),
                     "status": msg.status,
                     "content": msg.text,
                 },

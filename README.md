@@ -88,6 +88,11 @@ Other commands: `uv run harness chat` (terminal chat as admin), `uv run harness 
   the stream starts. `: ping` comments keep idle connections open, and disconnecting cancels
   the run. Try it with `curl -N -X POST localhost:8000/sessions/<id>/messages/stream
   -H 'content-type: application/json' -d '{"text": "hi"}'`.
+- `GET /sessions/{id}/messages` returns the conversation so far, so a client can rebuild a
+  chat after a reload: `{session_id, title, status: idle|running|paused, pending_approval,
+  items}`. Each item is `{type, data}` in the stream's shapes, whole instead of as deltas:
+  `user_message`, `thinking`, `text`, `tool_call`, `tool_result`, and `approval_required` at
+  the end when paused.
 - Conversation state is checkpointed in Postgres by `langgraph-checkpoint-postgres`, which
   manages its own `checkpoint*` tables (created on startup, excluded from Alembic).
 - MCP servers, per user:

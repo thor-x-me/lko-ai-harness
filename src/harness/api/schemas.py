@@ -38,6 +38,19 @@ class RunOut(BaseModel):
     pending_approval: list[dict[str, Any]]
 
 
+class EventOut(BaseModel):
+    type: str  # user_message, thinking, text, tool_call, tool_result, approval_required
+    data: dict[str, Any]
+
+
+class HistoryOut(BaseModel):
+    session_id: UUID
+    title: str | None
+    status: Literal["idle", "running", "paused"]
+    pending_approval: list[dict[str, Any]]
+    items: list[EventOut]
+
+
 class ToolOut(BaseModel):
     id: str
     description: str

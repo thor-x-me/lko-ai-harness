@@ -1,4 +1,5 @@
-"""Streamed runs: typed events from AgentRuntime.stream and the SSE endpoints."""
+"""Streamed runs (AgentRuntime.stream, SSE endpoints) and session history, which uses
+the same event shapes."""
 
 import asyncio
 import json
@@ -21,8 +22,9 @@ from harness.api.app import app
 from harness.bootstrap import Harness
 from harness.config import AgentConfig, HarnessConfig
 from harness.db import SessionLocal
+from harness.identity import ensure_admin
 from harness.policy import PolicyGate
-from harness.storage import AgentSession, AuditLog, Usage
+from harness.storage import AgentSession, AuditLog, Usage, User
 from harness.tools import ToolRegistry
 from harness.tools.mcp import McpTools
 from tests.test_agent import MERGED, get_repo, merge_pull_request
@@ -247,6 +249,66 @@ async def test_closing_the_stream_cancels_the_run_and_frees_the_session(user):
     assert of(after, "done")[0]["reply"] == "Fine. "
 
 
+async def test_history_replays_the_conversation_in_stream_shapes(user):
+    who, sid = user
+    look = {"name": "github__get_repo", "args": {"repo": "a/b"}}
+    merge = {"name": "github__merge_pull_request", "args": {"repo": "a/b", "number": 7}}
+    rt, *_ = make_runtime(
+        [
+            Turn(thinking="Look it up.", text="Checking.", calls=[look]),
+            Turn(text="42 stars."),
+            Turn(calls=[merge]),
+        ]
+    )
+    streamed = await collect(rt.stream(who, sid, "how popular is a/b?"))
+    await collect(rt.stream(who, sid, "merge a/b#7"))
+
+    status, items = await rt.history(sid)
+    assert status == "paused"
+    assert [(e.type, e.data.get("text") or e.data.get("tool")) for e in items] == [
+        ("user_message", "how popular is a/b?"),
+        ("thinking", "Look it up."),
+        ("text", "Checking. "),
+        ("tool_call", "github.get_repo"),
+        ("tool_result", "github.get_repo"),
+        ("text", "42 stars. "),
+        ("user_message", "merge a/b#7"),
+        ("tool_call", "github.merge_pull_request"),
+        ("approval_required", "github.merge_pull_request"),
+    ]
+    # Tool events are identical to the streamed ones, so clients render both the same way.
+    assert of(items, "tool_call")[0] == of(streamed, "tool_call")[0]
+    assert of(items, "tool_result") == of(streamed, "tool_result")
+
+    await collect(rt.stream_resume(who, sid, approved=False))
+    status, items = await rt.history(sid)
+    assert status == "idle"
+    assert items[-1].type == "tool_result" and items[-1].data["status"] == "error"
+
+
+async def test_history_of_a_running_session_shows_saved_steps(user):
+    who, sid = user
+    SLOW.clear()
+    slow = {"name": "github__slow_check", "args": {"repo": "a/b"}}
+    rt, *_ = make_runtime([Turn(calls=[slow]), Turn(text="Fine.")])
+
+    run = asyncio.create_task(collect(rt.stream(who, sid, "check a/b")))
+    await asyncio.sleep(0.05)  # the run is now inside slow_check
+    status, items = await rt.history(sid)
+    assert status == "running"
+    assert [e.type for e in items] == ["user_message", "tool_call"]
+
+    SLOW.set()
+    await run
+    assert (await rt.history(sid))[0] == "idle"
+
+
+async def test_history_of_a_new_session_is_empty(user):
+    who, sid = user
+    rt, *_ = make_runtime([])
+    assert await rt.history(sid) == ("idle", [])
+
+
 # --- SSE endpoints ---------------------------------------------------------------
 
 
@@ -336,3 +398,43 @@ async def test_sse_sends_heartbeats_while_a_tool_runs(client, monkeypatch):
     r = await client.post(f"/sessions/{sid}/messages/stream", json={"text": "check"})
     assert ": ping" in r.text
     assert parse_sse(r.text)[-1][1]["status"] == "completed"
+
+
+async def test_history_endpoint(client):
+    merge = {"name": "github__merge_pull_request", "args": {"repo": "a/b", "number": 7}}
+    client.install([Turn(text="Merging.", calls=[merge])])
+    sid = await client.new_session()
+    await client.post(f"/sessions/{sid}/messages/stream", json={"text": "merge a/b#7"})
+
+    r = await client.get(f"/sessions/{sid}/messages")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["session_id"] == sid and body["title"] == "streaming-test"
+    assert body["status"] == "paused"
+    assert body["pending_approval"][0]["tool"] == "github.merge_pull_request"
+    assert [i["type"] for i in body["items"]] == [
+        "user_message",
+        "text",
+        "tool_call",
+        "approval_required",
+    ]
+    assert body["items"][0]["data"] == {"text": "merge a/b#7"}
+
+
+async def test_history_endpoint_hides_other_users_sessions(client):
+    client.install([])
+    async with SessionLocal() as db:
+        await ensure_admin(db)
+        other = User(username=f"other-{uuid.uuid4().hex[:8]}")
+        db.add(other)
+        await db.commit()
+        theirs = AgentSession(user_id=other.id)
+        db.add(theirs)
+        await db.commit()
+    try:
+        r = await client.get(f"/sessions/{theirs.id}/messages")
+        assert r.status_code == 404
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(User).where(User.id == other.id))
+            await db.commit()

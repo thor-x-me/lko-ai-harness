@@ -31,6 +31,13 @@ class RegisteredTool:
         return f"{self.server}.{self.name}"
 
 
+def canonical_id(model_name: str) -> str:
+    """`server__tool` -> `server.tool`. Server names never contain "__", so split on the
+    first one. A name without it (a tool the model made up) is returned unchanged."""
+    server, sep, name = model_name.partition(SEP)
+    return f"{server}.{name}" if sep else model_name
+
+
 def register(server: str, tool: BaseTool, *, user_added: bool = False) -> RegisteredTool:
     """Wrap a tool under its model-facing name `server__tool`."""
     name = tool.name
