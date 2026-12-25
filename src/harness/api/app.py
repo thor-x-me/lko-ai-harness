@@ -1,0 +1,404 @@
+"""HTTP API. Run with: uv run harness serve"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from harness.agent import AgentRuntime, RunResult, SessionBusy
+from harness.api import schemas as s
+from harness.bootstrap import Harness, build_harness
+from harness.db import SessionLocal, get_db
+from harness.identity import Identity, current_identity, ensure_admin, login
+from harness.security import encrypt, hash_password
+from harness.storage import AgentSession, Credential, Grant, User, UserMcpServer
+from harness.tools import RegisteredTool
+from harness.tools.mcp import custom_connection, fill_credentials
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async with SessionLocal() as db:
+        await ensure_admin(db)
+    async with build_harness() as harness:
+        app.state.harness = harness
+        yield
+
+
+app = FastAPI(title="GitHub Agent Harness", lifespan=lifespan)
+
+
+@app.exception_handler(SessionBusy)
+async def session_busy(_: Request, exc: SessionBusy) -> JSONResponse:
+    return JSONResponse(
+        {"detail": "a run is already in progress for this session"},
+        status_code=status.HTTP_409_CONFLICT,
+    )
+
+
+def harness(request: Request) -> Harness:
+    return request.app.state.harness
+
+
+def runtime(h: Harness = Depends(harness)) -> AgentRuntime:
+    return h.runtime
+
+
+def require_admin(who: Identity = Depends(current_identity)) -> Identity:
+    if not who.is_admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "admin only")
+    return who
+
+
+async def own_session(
+    session_id: UUID,
+    who: Identity = Depends(current_identity),
+    db: AsyncSession = Depends(get_db),
+) -> AgentSession:
+    row = await db.get(AgentSession, session_id)
+    if row is None or row.user_id != who.user_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "session not found")
+    # The agent run that follows can take minutes. Hand the connection back to the pool
+    # now instead of holding it (in an open transaction) until the response is sent.
+    await db.close()
+    return row
+
+
+def _run_out(result: RunResult) -> s.RunOut:
+    return s.RunOut(reply=result.reply, pending_approval=result.pending_approval)
+
+
+@app.get("/health")
+async def health(db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    await db.execute(text("select 1"))
+    return {"status": "ok"}
+
+
+@app.post("/auth/login", response_model=s.TokenOut)
+async def do_login(body: s.LoginIn, db: AsyncSession = Depends(get_db)) -> s.TokenOut:
+    return s.TokenOut(access_token=await login(db, body.username, body.password))
+
+
+@app.get("/tools", response_model=list[s.ToolOut])
+async def list_tools(
+    who: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> list[s.ToolOut]:
+    grants = await h.gate.grants_for(who.user_id) if h.gate.enforcing else []
+    visible = h.gate.visible(await h.mcp.tools_for(who.user_id), grants, who.is_admin)
+    return [s.ToolOut(id=t.id, description=t.tool.description) for t in visible]
+
+
+@app.post("/sessions", response_model=s.SessionOut, status_code=201)
+async def create_session(
+    body: s.SessionIn,
+    who: Identity = Depends(current_identity),
+    db: AsyncSession = Depends(get_db),
+) -> s.SessionOut:
+    row = AgentSession(user_id=who.user_id, title=body.title)
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return s.SessionOut(id=row.id, title=row.title)
+
+
+@app.get("/sessions", response_model=list[s.SessionOut])
+async def list_sessions(
+    who: Identity = Depends(current_identity), db: AsyncSession = Depends(get_db)
+) -> list[s.SessionOut]:
+    rows = await db.scalars(
+        select(AgentSession)
+        .where(AgentSession.user_id == who.user_id)
+        .order_by(AgentSession.id.desc())
+    )
+    return [s.SessionOut(id=r.id, title=r.title) for r in rows]
+
+
+@app.post("/sessions/{session_id}/messages", response_model=s.RunOut)
+async def send_message(
+    body: s.MessageIn,
+    session: AgentSession = Depends(own_session),
+    who: Identity = Depends(current_identity),
+    rt: AgentRuntime = Depends(runtime),
+) -> s.RunOut:
+    return _run_out(await rt.send(who, session.id, body.text))
+
+
+@app.post("/sessions/{session_id}/approval", response_model=s.RunOut)
+async def approve(
+    body: s.ApprovalIn,
+    session: AgentSession = Depends(own_session),
+    who: Identity = Depends(current_identity),
+    rt: AgentRuntime = Depends(runtime),
+) -> s.RunOut:
+    return _run_out(await rt.resume(who, session.id, body.approved))
+
+
+@app.put("/credentials", status_code=204)
+async def put_credential(
+    body: s.CredentialIn,
+    who: Identity = Depends(current_identity),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    await _upsert_credential(db, who.user_id, body.name, body.value)
+    await db.commit()
+
+
+async def _upsert_credential(db: AsyncSession, user_id: UUID, name: str, value: str) -> None:
+    stmt = insert(Credential).values(user_id=user_id, name=name, ciphertext=encrypt(value))
+    stmt = stmt.on_conflict_do_update(
+        constraint="uq_credentials_user_id", set_={"ciphertext": stmt.excluded.ciphertext}
+    )
+    await db.execute(stmt)
+
+
+# --- MCP servers -------------------------------------------------------------
+# These endpoints connect to remote servers, which can take seconds, so they open
+# short DB sessions around the network call instead of holding one through it.
+
+
+async def _probe(
+    h: Harness, name: str, connection: dict[str, Any], *, user_added: bool
+) -> list[RegisteredTool]:
+    try:
+        return await h.mcp.probe(name, connection, user_added=user_added)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        detail = f"could not list tools from {name}: {exc or type(exc).__name__}"
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail) from exc
+
+
+def _tools_out(server: str, tools: list[RegisteredTool]) -> s.McpToolsOut:
+    return s.McpToolsOut(server=server, tools=[t.id for t in tools])
+
+
+@app.get("/mcp/catalog", response_model=list[s.McpCatalogOut])
+async def mcp_catalog(
+    who: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> list[s.McpCatalogOut]:
+    names = {n for e in h.mcp.catalog.values() for n in e.credentials}
+    async with SessionLocal() as db:
+        have = await h.mcp.credentials(db, who.user_id, names)
+    return [
+        s.McpCatalogOut(
+            key=e.key,
+            title=e.title,
+            description=e.description,
+            credentials=list(e.credentials),
+            connected=all(n in have for n in e.credentials),
+        )
+        for e in h.mcp.catalog.values()
+    ]
+
+
+@app.put("/mcp/catalog/{key}/credentials", response_model=s.McpToolsOut)
+async def connect_catalog_server(
+    key: str,
+    body: s.McpCredentialsIn,
+    who: Identity = Depends(current_identity),
+    h: Harness = Depends(harness),
+) -> s.McpToolsOut:
+    """Connect a per-user catalog server with your own credentials (tested before saving)."""
+    entry = h.mcp.catalog.get(key)
+    if entry is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such catalog server")
+    if not entry.per_user:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, f"{key} is shared and needs no credentials"
+        )
+    if unknown := set(body.values) - set(entry.credentials):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, f"{key} does not use {sorted(unknown)}"
+        )
+    async with SessionLocal() as db:
+        creds = {**await h.mcp.credentials(db, who.user_id, entry.credentials), **body.values}
+    if missing := [n for n in entry.credentials if n not in creds]:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"missing {missing}")
+    tools = await _probe(h, key, fill_credentials(entry.connection, creds), user_added=False)
+    async with SessionLocal() as db:
+        for name, value in body.values.items():
+            await _upsert_credential(db, who.user_id, name, value)
+        await db.commit()
+    h.mcp.forget(who.user_id, key)
+    return _tools_out(key, tools)
+
+
+@app.delete("/mcp/catalog/{key}/credentials", status_code=204)
+async def disconnect_catalog_server(
+    key: str, who: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> None:
+    """Remove your credentials for this server. Credentials are by name, so another
+    catalog server that uses the same name loses them too."""
+    entry = h.mcp.catalog.get(key)
+    if entry is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such catalog server")
+    async with SessionLocal() as db:
+        await db.execute(
+            delete(Credential).where(
+                Credential.user_id == who.user_id, Credential.name.in_(entry.credentials)
+            )
+        )
+        await db.commit()
+    h.mcp.forget(who.user_id, key)
+
+
+def _custom_enabled(h: Harness = Depends(harness)) -> Harness:
+    if not h.mcp.cfg.custom_mcp_servers.enabled:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "custom MCP servers are turned off")
+    return h
+
+
+def _server_out(h: Harness, row: UserMcpServer) -> s.UserMcpServerOut:
+    headers = custom_connection(row).get("headers") or {}
+    return s.UserMcpServerOut(
+        name=row.name,
+        transport=row.transport,
+        url=row.url,
+        header_names=sorted(headers),
+        enabled=row.enabled,
+        last_error=h.mcp.last_error(row.user_id, row.name),
+    )
+
+
+async def _own_server(db: AsyncSession, who: Identity, name: str) -> UserMcpServer:
+    row = await db.scalar(
+        select(UserMcpServer).where(
+            UserMcpServer.user_id == who.user_id, UserMcpServer.name == name
+        )
+    )
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such MCP server")
+    return row
+
+
+def _encrypt_headers(headers: dict[str, str] | None) -> bytes | None:
+    return encrypt(json.dumps(headers)) if headers else None
+
+
+@app.get("/mcp/servers", response_model=list[s.UserMcpServerOut])
+async def list_mcp_servers(
+    who: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> list[s.UserMcpServerOut]:
+    async with SessionLocal() as db:
+        rows = await db.scalars(
+            select(UserMcpServer)
+            .where(UserMcpServer.user_id == who.user_id)
+            .order_by(UserMcpServer.name)
+        )
+        return [_server_out(h, r) for r in rows]
+
+
+@app.post("/mcp/servers", response_model=s.McpToolsOut, status_code=201)
+async def add_mcp_server(
+    body: s.UserMcpServerIn,
+    who: Identity = Depends(current_identity),
+    h: Harness = Depends(_custom_enabled),
+) -> s.McpToolsOut:
+    """Add an MCP server for yourself. It is connected and its tools listed before saving."""
+    rules = h.mcp.cfg.custom_mcp_servers
+    if h.mcp.reserved(body.name):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{body.name} is a reserved server name")
+    if body.transport not in rules.transports:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, f"transport {body.transport} is not allowed"
+        )
+    async with SessionLocal() as db:
+        count = await db.scalar(
+            select(func.count())
+            .select_from(UserMcpServer)
+            .where(UserMcpServer.user_id == who.user_id)
+        )
+    if (count or 0) >= rules.max_per_user:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"limit of {rules.max_per_user} servers")
+
+    connection: dict[str, Any] = {"transport": body.transport, "url": body.url}
+    if body.headers:
+        connection["headers"] = body.headers
+    tools = await _probe(h, body.name, connection, user_added=True)
+
+    async with SessionLocal() as db:
+        db.add(
+            UserMcpServer(
+                user_id=who.user_id,
+                name=body.name,
+                transport=body.transport,
+                url=body.url,
+                headers_ciphertext=_encrypt_headers(body.headers),
+            )
+        )
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, f"you already have a server named {body.name}"
+            ) from exc
+    h.mcp.forget(who.user_id, body.name)
+    return _tools_out(body.name, tools)
+
+
+@app.patch("/mcp/servers/{name}", response_model=s.UserMcpServerOut)
+async def update_mcp_server(
+    name: str,
+    body: s.UserMcpServerPatch,
+    who: Identity = Depends(current_identity),
+    h: Harness = Depends(_custom_enabled),
+) -> s.UserMcpServerOut:
+    async with SessionLocal() as db:
+        row = await _own_server(db, who, name)
+        connection = custom_connection(row)
+        was_enabled = row.enabled
+    if body.url is not None:
+        connection["url"] = body.url
+    if body.headers is not None:
+        connection["headers"] = body.headers
+    enabled = was_enabled if body.enabled is None else body.enabled
+    changed = body.url is not None or body.headers is not None or (enabled and not was_enabled)
+    if enabled and changed:
+        await _probe(h, name, connection, user_added=True)
+
+    async with SessionLocal() as db:
+        row = await _own_server(db, who, name)
+        row.url = connection["url"]
+        row.headers_ciphertext = _encrypt_headers(connection.get("headers"))
+        row.enabled = enabled
+        await db.commit()
+    h.mcp.forget(who.user_id, name)
+    return _server_out(h, row)
+
+
+@app.delete("/mcp/servers/{name}", status_code=204)
+async def delete_mcp_server(
+    name: str, who: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> None:
+    async with SessionLocal() as db:
+        await db.delete(await _own_server(db, who, name))
+        await db.commit()
+    h.mcp.forget(who.user_id, name)
+
+
+@app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin)])
+async def create_user(body: s.UserIn, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    user = User(
+        username=body.username, password_hash=hash_password(body.password), is_admin=body.is_admin
+    )
+    db.add(user)
+    await db.commit()
+    return {"id": str(user.id)}
+
+
+@app.post("/admin/grants", status_code=201, dependencies=[Depends(require_admin)])
+async def create_grant(body: s.GrantIn, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    grant = Grant(**body.model_dump())
+    db.add(grant)
+    await db.commit()
+    return {"id": str(grant.id)}

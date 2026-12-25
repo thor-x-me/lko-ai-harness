@@ -1,0 +1,71 @@
+"""Wires config -> models, tools, policy, checkpointer -> agent runtime."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from harness.agent import AgentRuntime, build_graph
+from harness.config import get_config, get_settings
+from harness.db import SessionLocal
+from harness.llm import ModelRouter
+from harness.policy import PolicyGate
+from harness.tools import ToolRegistry
+from harness.tools.mcp import McpTools
+
+
+@dataclass
+class Harness:
+    runtime: AgentRuntime
+    registry: ToolRegistry
+    gate: PolicyGate
+    mcp: McpTools
+
+
+@asynccontextmanager
+async def open_checkpointer() -> AsyncIterator[AsyncPostgresSaver]:
+    """LangGraph checkpointer on a connection pool, so concurrent runs don't queue on one socket."""
+    settings = get_settings()
+    async with AsyncConnectionPool(
+        settings.psycopg_url,
+        max_size=settings.checkpoint_pool_size,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        open=False,
+    ) as pool:
+        checkpointer = AsyncPostgresSaver(pool)  # type: ignore[arg-type]
+        await checkpointer.setup()  # creates/upgrades LangGraph's own checkpoint tables
+        yield checkpointer
+
+
+@asynccontextmanager
+async def build_harness() -> AsyncIterator[Harness]:
+    cfg = get_config()
+
+    registry = ToolRegistry()
+    registry.load_local()
+    mcp = McpTools(registry, cfg, SessionLocal)
+    await registry.load_mcp(mcp.shared_connections())
+
+    gate = PolicyGate(cfg, SessionLocal)
+    router = ModelRouter(cfg.models)
+
+    async with open_checkpointer() as checkpointer:
+        graph = build_graph(
+            router=router,
+            registry=registry,
+            gate=gate,
+            sessionmaker=SessionLocal,
+            agent_cfg=cfg.agent,
+            checkpointer=checkpointer,
+        )
+        yield Harness(
+            runtime=AgentRuntime(graph, gate, mcp, cfg.agent.max_steps),
+            registry=registry,
+            gate=gate,
+            mcp=mcp,
+        )

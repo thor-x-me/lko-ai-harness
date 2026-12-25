@@ -1,0 +1,68 @@
+# Harness configuration. ${VAR} is replaced from the environment.
+
+switches:
+  # OFF: every request runs as the built-in admin user.
+  # ON:  callers log in and get their own sessions and credentials.
+  multi_user: false
+  # OFF: every tool is allowed.
+  # ON:  a tool call is denied unless the user holds a grant (server > tool > arguments).
+  access_control: false
+
+models:
+  default: anthropic/claude-sonnet-5-5
+  fallback: null            # e.g. openai/gpt-5.2
+  max_retries: 3
+  # Adding a provider is one entry here. kind: openai | anthropic | google | openai_compatible
+  providers:
+    anthropic:
+      kind: anthropic
+      api_key: ${ANTHROPIC_API_KEY}
+    openai:
+      kind: openai
+      api_key: ${OPENAI_API_KEY}
+    google:
+      kind: google
+      api_key: ${GOOGLE_API_KEY}
+    qwen:
+      kind: openai_compatible
+      base_url: https://dashscope-intl.aliyuncs.com/compatible-mode/v1
+      api_key: ${QWEN_API_KEY}
+  # USD per million tokens, used for the usage table. Unlisted models record cost 0.
+  pricing: {}
+  #  anthropic/claude-sonnet-5-5: {input: 3.0, output: 15.0}
+
+# The MCP catalog: servers users can connect to directly. One entry per server, in
+# langchain-mcp-adapters connection format, plus optional title/description.
+# - No ${cred:NAME} in the entry: shared. Loaded at startup, every user gets it.
+# - With ${cred:NAME}: per-user. Each user connects with their own credential NAME
+#   (PUT /mcp/catalog/{key}/credentials). Falls back to a shared credential row,
+#   then to the environment variable NAME. Unset it in .env to make users bring their own.
+mcp_servers:
+  github:
+    title: GitHub
+    description: Repositories, issues and pull requests.
+    transport: streamable_http
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      Authorization: Bearer ${cred:GITHUB_TOKEN}
+
+# MCP servers users add for themselves (POST /mcp/servers). Only that user sees them.
+# Their tools skip access-control grants (the user's own server and credentials),
+# but approval patterns still apply.
+custom_mcp_servers:
+  enabled: true
+  transports: [streamable_http, sse]   # never stdio: that would run commands on this host
+  allow_private_networks: false        # refuse URLs resolving to loopback/private/link-local
+  require_approval: false              # true: every call to a user-added tool needs a yes
+  max_per_user: 20
+
+# Tool calls matching these patterns pause for a human yes/no.
+approval:
+  require_for:
+    - github.merge_*
+    - github.delete_*
+
+agent:
+  system_prompt: |
+    You are a GitHub assistant. Use the tools available to you. Ask before guessing repository names.
+  max_steps: 25

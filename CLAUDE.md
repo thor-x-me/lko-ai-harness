@@ -1,0 +1,72 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A GitHub agent harness: a LangGraph agent loop that sits behind an identity layer and a policy gate, with pluggable model providers and tools (MCP servers or local Python functions). The target design is `github-harness-architecture.excalidraw`; keep code changes consistent with it.
+
+Stack: Python 3.13 (uv), FastAPI, PostgreSQL 18, SQLAlchemy 2 async + Alembic, LangGraph.
+
+## Commands
+
+```bash
+uv sync                                   # install deps
+docker compose up -d --wait               # Postgres 18 on localhost:5434 (not 5432/5433)
+uv run alembic upgrade head               # apply migrations
+uv run alembic revision --autogenerate -m "msg"   # after editing storage/models.py
+uv run harness serve [--reload]           # API at http://127.0.0.1:8000/docs
+uv run harness chat                       # terminal chat as the built-in admin
+uv run harness tools                      # list registered tools (local + MCP)
+uv run pytest                             # all tests (Postgres must be running)
+uv run pytest tests/test_agent.py::test_risky_tool_pauses_for_approval_then_runs
+uv run ruff format . && uv run ruff check . --fix
+```
+
+Settings come from `.env` (see `.env.example`); harness behaviour comes from `config/harness.yaml`, where `${VAR}` is expanded from the environment.
+
+## Architecture
+
+The request path is: API/CLI → `identity.current_identity` → `AgentRuntime` (`agent/runtime.py`) → compiled graph (`agent/graph.py`) → model (`llm.ModelRouter`) and tools (`ToolNode` wrapped by the policy gate). `bootstrap.build_harness()` wires all of it and is shared by the API lifespan and the CLI. Change wiring there, not in each entry point.
+
+**Two switches** (`config/harness.yaml` → `switches`):
+- `multi_user` (`identity.py`). Off: every caller resolves to the built-in admin from `ADMIN_USERNAME`, created on demand. On: callers send a bearer token from `POST /auth/login`, and only its SHA-256 is stored in `auth_tokens`.
+- `access_control` (`policy.py`). Off: everything allowed. On: denied unless the user has a `Grant` (server → tool glob → `arg_rules` globs). Admins bypass grants. Approval rules (`approval.require_for`) apply whatever the switch says.
+
+**The policy gate runs twice, on purpose.** The `agent` node binds only `gate.visible(...)` tools (server/tool level). The `guarded` wrapper (`ToolNode(awrap_tool_call=...)`) checks every call again at execution, including argument rules, because a model can still emit a call for a tool it was never shown. Any new tool-execution path must go through `PolicyGate.check`.
+
+**Tool naming.** The canonical id is `server.tool` (`github.merge_pull_request`). It's used in grants, approval patterns and `audit_log`. Model APIs reject dots, so `ToolRegistry.add` renames the `BaseTool` to `server__tool`. Use `registry.by_model_name()` to map back. Local tools are registered under server `local`.
+
+**Human approval** uses LangGraph `interrupt()` inside `guarded`. A paused run returns `pending_approval` (from the `__interrupt__` key). `AgentRuntime.resume` sends `Command(resume={"approved": bool})`. Audit rows are written only after the decision, so the replayed node doesn't log twice.
+
+**Per-run context vs. checkpointed state.** `AgentContext` (user, session, is_admin, grants) is passed as `context=` on every invoke/resume and is not saved. Conversation messages are checkpointed by `langgraph-checkpoint-postgres`, with thread_id = `AgentSession.id`. Grants are loaded fresh on each run.
+
+**Storage.** App tables live in `storage/models.py` and are managed by Alembic. Primary keys use Postgres 18's `uuidv7()`, so PG ≥ 18 is required. LangGraph owns its `checkpoint*` tables (created by `checkpointer.setup()` at startup). `migrations/env.py` excludes them from autogenerate; don't add them to models or migrations. Constraint names follow the `NAMING` convention; `PUT /credentials` upserts on `uq_credentials_user_id`.
+
+**Concurrency.** Endpoints that start an agent run must give their request DB session back to the pool first (`own_session` calls `db.close()`), or each run pins a connection for its whole length and the pool runs dry. The checkpointer runs on its own psycopg pool (`bootstrap.open_checkpointer`). Pool sizes come from `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` and `CHECKPOINT_POOL_SIZE`. `AgentRuntime` allows one run per session at a time; a second one raises `SessionBusy`, which the API returns as 409.
+
+**Two DB drivers from one URL.** `Settings.sqlalchemy_url` (asyncpg, for app and Alembic) and `Settings.psycopg_url` (psycopg, for the checkpointer) are both derived from `DATABASE_URL`.
+
+**Model layer.** Model ids are `<provider>/<model>`. Provider `kind` is one of `openai | anthropic | google | openai_compatible` (`base_url` + key covers Qwen, vLLM and similar). Retries come from each client's `max_retries`. The fallback is applied after `bind_tools`, because `RunnableWithFallbacks` can't bind tools. Cost uses `models.pricing` keyed by the configured model id.
+
+**MCP servers** (`tools/mcp.py`). Three kinds:
+- *Shared catalog* entries (`mcp_servers` with no `${cred:NAME}`) load once at startup into `ToolRegistry`.
+- *Per-user catalog* entries contain `${cred:NAME}`. Each run fills those from the user's `Credential` NAME, then the shared row (user_id NULL), then the env var NAME. Users connect with `PUT /mcp/catalog/{key}/credentials`.
+- *Custom* servers live in `user_mcp_servers`, are private to their owner, use remote transports only, and store their headers Fernet-encrypted. `check_url` refuses non-public addresses unless `custom_mcp_servers.allow_private_networks` is on.
+
+`McpTools.tools_for(user_id)` resolves the full per-run tool set and caches each user's server tools by connection fingerprint (`CACHE_TTL`, and `ERROR_TTL` for failures). `AgentRuntime` puts that set in `AgentContext.tools`. `guarded` looks tools up there and passes them with `execute(request.override(tool=...))`, because the compiled `ToolNode` only knows the shared tools. Server names are reserved for `local` and catalog keys, and must match `SERVER_NAME`. Tools from a user's own servers have `user_added=True`: they skip grants, but approval patterns and `custom_mcp_servers.require_approval` still apply. Endpoints that probe a server open short DB sessions around the network call instead of holding one.
+
+**Extension points:** a new provider or catalog MCP server is a YAML entry. A new local tool is a `@local_tool` function in `tools/local.py`. A failing MCP server is logged and skipped.
+
+## Testing notes
+
+- Tests use the real dev database through the global `SessionLocal`, so pytest-asyncio runs one session-scoped event loop (set in `pyproject.toml`). Don't add per-test loops, or asyncpg connections break.
+- `tests/test_agent.py` drives the real graph with `ScriptedRouter` (a stand-in for `ModelRouter`: `with_tools`, `primary_id`, `cost`) and `InMemorySaver`. Use that pattern for agent behaviour tests instead of calling real models.
+
+## Known gaps
+
+- No Web UI yet; only the API and CLI.
+- `check_url` resolves the host when a server is added and when it is loaded, but every tool call connects again. DNS rebinding between those steps isn't blocked.
+- The tool cache is in-process, so each worker loads a user's servers separately. An OAuth flow for MCP servers isn't implemented: only static headers and credentials.
+- The per-session run lock is in-process. With several workers, two runs on one session can still overlap unless a session always goes to the same worker.
+- Several approval interrupts from parallel tool calls in one turn haven't been tested.

@@ -1,0 +1,83 @@
+# lko-ai-harness
+
+A GitHub agent harness: a LangGraph agent loop behind an identity layer and a policy gate,
+with pluggable model providers and tools (MCP servers or local Python functions).
+
+```
+CLI / Web UI / API
+      │
+  Identity ─────────── SWITCH 1 multi_user
+      │
+  Agent loop (LangGraph) ⇄ Storage (Postgres)
+      │               ⇄ Model layer (OpenAI, Anthropic, Google, OpenAI-compatible)
+  Policy gate ──────── SWITCH 2 access_control
+      │         ⇄ Human approval (risky tools)
+  Tool registry
+   ├─ MCP servers (GitHub, …)
+   └─ Local tools
+```
+
+Stack: Python 3.13, FastAPI, PostgreSQL 18, SQLAlchemy 2 (async) + Alembic, LangGraph.
+
+## Setup
+
+```bash
+uv sync                          # install
+cp .env.example .env             # then fill in SECRET_KEY, model keys, GITHUB_TOKEN
+docker compose up -d --wait      # Postgres 18 on localhost:5434
+uv run alembic upgrade head      # app tables
+uv run harness serve             # http://127.0.0.1:8000/docs
+```
+
+Generate `SECRET_KEY` with
+`uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+
+Other commands: `uv run harness chat` (terminal chat as admin), `uv run harness tools`
+(list registered tools), `uv run pytest` (needs the database running).
+
+## Layout
+
+| Path | Diagram box |
+| --- | --- |
+| `src/harness/api/app.py`, `cli.py` | CLI, API |
+| `src/harness/identity.py` | Identity + switch 1 |
+| `src/harness/agent/graph.py` | Agent loop |
+| `src/harness/llm.py` | Model layer (retries, fallback) |
+| `src/harness/policy.py` | Policy gate + switch 2 |
+| `src/harness/tools/` | Tool registry, MCP loading, local tools |
+| `src/harness/storage/models.py`, `migrations/` | Storage |
+| `config/harness.yaml` | Switches, providers, MCP servers, approval rules |
+
+## Extending
+
+- **Model provider:** add an entry under `models.providers` (`kind: openai_compatible` plus
+  `base_url` covers Qwen, vLLM, Ollama and the like). Pick it with `models.default: <provider>/<model>`.
+- **MCP server (catalog):** add an entry under `mcp_servers` (langchain-mcp-adapters connection
+  format, plus optional `title`/`description`). Put `${cred:NAME}` where a user's own secret goes
+  and each user connects it themselves; without it, the server is shared by everyone.
+- **Local tool:** write a function decorated with `@local_tool` in `src/harness/tools/local.py`.
+- **Schema change:** edit `storage/models.py`, then
+  `uv run alembic revision --autogenerate -m "..."` and `uv run alembic upgrade head`.
+
+## How it behaves
+
+- Tools are named `server.tool` (`github.create_pull_request`) in policy, approvals and audit.
+  Model APIs reject dots, so the model sees `server__tool`.
+- With `access_control` on, a user sees only tools covered by their grants, and each call is
+  checked again at execution against the grant's argument rules (e.g. `{"repo": ["my-org/*"]}`).
+  Admins bypass grants.
+- Tools matching `approval.require_for` pause the run (LangGraph `interrupt`). The API returns
+  `pending_approval`; resume with `POST /sessions/{id}/approval {"approved": true}`.
+- Conversation state is checkpointed in Postgres by `langgraph-checkpoint-postgres`, which
+  manages its own `checkpoint*` tables (created on startup, excluded from Alembic).
+- MCP servers, per user:
+  - `GET /mcp/catalog` lists catalog servers and whether you're connected.
+  - `PUT /mcp/catalog/{key}/credentials {"values": {"GITHUB_TOKEN": "..."}}` connects one with
+    your own credentials. It is tested first, and `DELETE` disconnects it.
+  - `POST /mcp/servers {"name", "url", "transport", "headers"}` adds your own remote server. It
+    is tested first, and its headers are stored encrypted. Only you see its tools.
+  - `GET`/`PATCH`/`DELETE /mcp/servers[/{name}]` manage your servers.
+  - Rules for user-added servers live under `custom_mcp_servers`: no stdio, public URLs only by
+    default, optional approval for every call, and a per-user limit.
+- Every tool decision goes to `audit_log`; every model call goes to `usage` (tokens, and cost if
+  `models.pricing` lists the model).

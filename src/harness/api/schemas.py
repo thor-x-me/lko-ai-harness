@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class SessionIn(BaseModel):
+    title: str | None = None
+
+
+class SessionOut(BaseModel):
+    id: UUID
+    title: str | None
+
+
+class MessageIn(BaseModel):
+    text: str
+
+
+class ApprovalIn(BaseModel):
+    approved: bool
+
+
+class RunOut(BaseModel):
+    reply: str
+    pending_approval: list[dict[str, Any]]
+
+
+class ToolOut(BaseModel):
+    id: str
+    description: str
+
+
+class UserIn(BaseModel):
+    username: str
+    password: str
+    is_admin: bool = False
+
+
+class GrantIn(BaseModel):
+    user_id: UUID
+    server: str
+    tool: str = "*"
+    arg_rules: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class CredentialIn(BaseModel):
+    name: str
+    value: str
+
+
+class McpCatalogOut(BaseModel):
+    key: str
+    title: str
+    description: str
+    credentials: list[str]  # names the user supplies to connect; empty = shared by everyone
+    connected: bool
+
+
+class McpCredentialsIn(BaseModel):
+    values: dict[str, str]
+
+
+class McpToolsOut(BaseModel):
+    server: str
+    tools: list[str]
+
+
+class UserMcpServerIn(BaseModel):
+    name: str = Field(pattern=r"^[a-z][a-z0-9-]{0,39}$")
+    transport: Literal["streamable_http", "sse"] = "streamable_http"
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)  # put secrets here, not in the url
+
+
+class UserMcpServerPatch(BaseModel):
+    url: str | None = None
+    headers: dict[str, str] | None = None  # replaces all headers
+    enabled: bool | None = None
+
+
+class UserMcpServerOut(BaseModel):
+    name: str
+    transport: str
+    url: str
+    header_names: list[str]  # values are never returned
+    enabled: bool
+    last_error: str | None
