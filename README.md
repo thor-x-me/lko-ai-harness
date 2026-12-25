@@ -114,8 +114,13 @@ Run the tests with `uv run pytest` (needs the database running).
     `multi_user` on the environment is ignored (the server logs which variables), so one
     operator token in `.env` can't make every user act as that account.
   - OAuth servers (`auth: oauth` in the catalog, `"oauth": true` in the listing):
-    `POST /mcp/catalog/{key}/oauth` returns an `authorization_url`. Open it in a browser and
-    approve; the provider sends you back to `GET /oauth/callback`, which stores your tokens
+    `POST /mcp/catalog/{key}/oauth` returns an `authorization_url`: a link to this server
+    (`/oauth/start/{id}`). Open it in a browser. With `multi_user` on it first asks you to sign
+    in there, as the same account that asked, then sends you to the provider to approve. The
+    provider sends you back to `GET /oauth/callback`, which only completes in a browser
+    signed in as that account. That way nobody can start a flow and get someone else to
+    approve it, connecting that person's account to theirs. The browser sign-in is a cookie
+    limited to `/oauth` pages, never accepted by the API. The callback stores your tokens
     encrypted and says whether it worked (or redirects to `mcp_oauth.return_url` with
     `?server=&status=connected|error&message=`). After that each run sends your token, refreshed
     when it's close to expiry. Discovery follows the MCP authorization spec (protected

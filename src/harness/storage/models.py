@@ -67,13 +67,18 @@ class User(Base):
 
 
 class AuthToken(Base):
-    """Login sessions (multi_user on). Only the token's SHA-256 is stored."""
+    """Login sessions (multi_user on). Only the token's SHA-256 is stored.
+
+    scope "api": a bearer token from POST /auth/login. "browser": the cookie that
+    signs a browser in for the OAuth pages only (api/oauth_pages.py); never accepted
+    as API auth."""
 
     __tablename__ = "auth_tokens"
 
     id: Mapped[uuid.UUID] = _uuid_pk()
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    scope: Mapped[str] = mapped_column(String(16), server_default="api")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created()
 

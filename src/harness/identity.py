@@ -3,6 +3,9 @@
 SWITCH 1 (multi_user):
   OFF -> every caller is the built-in admin user.
   ON  -> callers send `Authorization: Bearer <token>` from POST /auth/login.
+
+Tokens have a scope: API_SCOPE for bearer tokens, BROWSER_SCOPE for the OAuth pages'
+cookie. Each is only accepted where its scope is.
 """
 
 from __future__ import annotations
@@ -19,6 +22,9 @@ from harness.config import get_config, get_settings
 from harness.db import get_db
 from harness.security import hash_password, hash_token, new_token, verify_password
 from harness.storage import AuthToken, User
+
+API_SCOPE = "api"
+BROWSER_SCOPE = "browser"
 
 
 @dataclass(frozen=True)
@@ -56,15 +62,45 @@ async def ensure_admin(db: AsyncSession) -> User:
     return user
 
 
-async def login(db: AsyncSession, username: str, password: str) -> str:
+async def authenticate(db: AsyncSession, username: str, password: str) -> User | None:
     user = await db.scalar(select(User).where(User.username == username))
     if user is None or not user.password_hash or not verify_password(user.password_hash, password):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid username or password")
+        return None
+    return user
+
+
+async def issue_token(db: AsyncSession, user_id: UUID, scope: str = API_SCOPE) -> str:
+    """A new login token for this user (commits); only its SHA-256 is stored."""
     token, digest = new_token()
     ttl = timedelta(hours=get_settings().session_ttl_hours)
-    db.add(AuthToken(user_id=user.id, token_hash=digest, expires_at=datetime.now(UTC) + ttl))
+    db.add(
+        AuthToken(
+            user_id=user_id, token_hash=digest, scope=scope, expires_at=datetime.now(UTC) + ttl
+        )
+    )
     await db.commit()
     return token
+
+
+async def token_user(db: AsyncSession, token: str, scope: str) -> User | None:
+    """The user a live token of this scope belongs to, or None."""
+    row = await db.execute(
+        select(User)
+        .join(AuthToken, AuthToken.user_id == User.id)
+        .where(
+            AuthToken.token_hash == hash_token(token),
+            AuthToken.scope == scope,
+            AuthToken.expires_at > datetime.now(UTC),
+        )
+    )
+    return row.scalar_one_or_none()
+
+
+async def login(db: AsyncSession, username: str, password: str) -> str:
+    user = await authenticate(db, username, password)
+    if user is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid username or password")
+    return await issue_token(db, user.id)
 
 
 async def current_identity(
@@ -76,13 +112,7 @@ async def current_identity(
 
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing bearer token")
-    digest = hash_token(authorization.split(" ", 1)[1].strip())
-    row = await db.execute(
-        select(User)
-        .join(AuthToken, AuthToken.user_id == User.id)
-        .where(AuthToken.token_hash == digest, AuthToken.expires_at > datetime.now(UTC))
-    )
-    user = row.scalar_one_or_none()
+    user = await token_user(db, authorization.split(" ", 1)[1].strip(), API_SCOPE)
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or expired token")
     return _identity(user)

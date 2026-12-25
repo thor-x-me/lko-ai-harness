@@ -65,6 +65,7 @@ HTTP_TIMEOUT = 15.0
 # Refresh a token this long before it expires, so one that a run picked up stays valid
 # for the run (the caller can ask for more, e.g. to cover its tool cache).
 REFRESH_MARGIN = 60.0
+_GONE = "this authorization link is unknown, used or expired; start again"
 MCP_PROTOCOL_VERSION = "2025-06-18"
 
 
@@ -109,12 +110,23 @@ class _Flow:
     client: dict[str, Any]
     verifier: str
     check: bool
+    authorization_url: str = ""  # the provider's, with state and PKCE challenge
 
 
 @dataclass(frozen=True)
 class Connected:
     user_id: UUID
     server: str
+
+
+@dataclass(frozen=True)
+class Started:
+    """launch_url: the harness link the user opens (GET /oauth/start/{id}); it checks
+    the browser, then sends it on to authorization_url, the provider's consent page."""
+
+    pending_id: UUID
+    launch_url: str
+    authorization_url: str
 
 
 def _now() -> datetime:
@@ -155,16 +167,18 @@ class McpOAuth:
         cfg: McpOAuthConfig,
         sessionmaker: async_sessionmaker[AsyncSession],
         *,
-        redirect_uri: str,
+        base_url: str,
         check_url: Callable[[str], Any],
         http: Callable[[], httpx.AsyncClient] | None = None,
     ):
-        """check_url: async callable that raises ValueError for a URL a user-added
-        server may not make us fetch (tools.mcp.check_url with the configured policy).
+        """base_url: where browsers reach this server (Settings.public_base_url).
+        check_url: async callable that raises ValueError for a URL a user-added server
+        may not make us fetch (tools.mcp.check_url with the configured policy).
         http: builds the HTTP client; tests pass one with a mock transport."""
         self.cfg = cfg
         self.sessionmaker = sessionmaker
-        self.redirect_uri = redirect_uri
+        self.base_url = base_url.rstrip("/")
+        self.redirect_uri = f"{self.base_url}/oauth/callback"
         self._check_url = check_url
         self._http = http or (
             lambda: httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=False)
@@ -181,8 +195,8 @@ class McpOAuth:
         *,
         preset: PresetClient | None = None,
         check: bool = False,
-    ) -> str:
-        """Discover, register if needed, and return the URL the user opens to approve."""
+    ) -> Started:
+        """Discover, register if needed, and keep the flow pending until the callback."""
         async with self._http() as http:
             www_url, www_scope = await self._challenge(http, server_url, check)
             prm = await self._resource_metadata(http, www_url, server_url, check)
@@ -217,29 +231,6 @@ class McpOAuth:
 
         pkce = PKCEParameters.generate()
         state = secrets.token_urlsafe(32)
-        flow = _Flow(
-            server_url=server_url,
-            issuer=issuer,
-            token_endpoint=str(asm.token_endpoint),
-            resource=resource,
-            scope=scope,
-            client=asdict(client),
-            verifier=pkce.code_verifier,
-            check=check,
-        )
-        async with self.sessionmaker() as db:
-            await db.execute(delete(McpOAuthPending).where(McpOAuthPending.expires_at < _now()))
-            db.add(
-                McpOAuthPending(
-                    state_hash=hash_token(state),
-                    user_id=user_id,
-                    server=server,
-                    flow_ciphertext=encrypt(json.dumps(asdict(flow))),
-                    expires_at=_now() + timedelta(seconds=self.cfg.state_ttl_seconds),
-                )
-            )
-            await db.commit()
-
         params = {
             "response_type": "code",
             "client_id": client.client_id,
@@ -252,7 +243,37 @@ class McpOAuth:
             params["resource"] = resource
         if scope:
             params["scope"] = scope
-        return f"{authorize}{'&' if urlsplit(authorize).query else '?'}{urlencode(params)}"
+        authorization_url = (
+            f"{authorize}{'&' if urlsplit(authorize).query else '?'}{urlencode(params)}"
+        )
+        flow = _Flow(
+            server_url=server_url,
+            issuer=issuer,
+            token_endpoint=str(asm.token_endpoint),
+            resource=resource,
+            scope=scope,
+            client=asdict(client),
+            verifier=pkce.code_verifier,
+            check=check,
+            authorization_url=authorization_url,
+        )
+        row = McpOAuthPending(
+            state_hash=hash_token(state),
+            user_id=user_id,
+            server=server,
+            flow_ciphertext=encrypt(json.dumps(asdict(flow))),
+            expires_at=_now() + timedelta(seconds=self.cfg.state_ttl_seconds),
+        )
+        async with self.sessionmaker() as db:
+            await db.execute(delete(McpOAuthPending).where(McpOAuthPending.expires_at < _now()))
+            db.add(row)
+            await db.commit()
+            pending_id = row.id
+        return Started(
+            pending_id=pending_id,
+            launch_url=f"{self.base_url}/oauth/start/{pending_id}",
+            authorization_url=authorization_url,
+        )
 
     async def _get(self, http: httpx.AsyncClient, url: str, check: bool) -> httpx.Response:
         await self._safe(url, check)
@@ -412,6 +433,15 @@ class McpOAuth:
             secret_expires_at=body.get("client_secret_expires_at"),
         )
 
+    async def pending(self, pending_id: UUID) -> tuple[McpOAuthPending, str]:
+        """The pending authorization behind a launch link, and the provider URL it leads
+        to; not used up. Raises OAuthError("invalid_state") if gone or expired."""
+        async with self.sessionmaker() as db:
+            row = await db.get(McpOAuthPending, pending_id)
+        if row is None or row.expires_at <= _now():
+            raise OAuthError("invalid_state", _GONE)
+        return row, _Flow(**json.loads(decrypt(row.flow_ciphertext))).authorization_url
+
     # --- step 2 -----------------------------------------------------------------
 
     async def take_pending(self, state: str) -> tuple[McpOAuthPending, _Flow]:
@@ -425,14 +455,24 @@ class McpOAuth:
             )
             await db.commit()
         if row is None or row.expires_at <= _now():
-            raise OAuthError(
-                "invalid_state", "this authorization link is unknown, used or expired; start again"
-            )
+            raise OAuthError("invalid_state", _GONE)
         return row, _Flow(**json.loads(decrypt(row.flow_ciphertext)))
 
-    async def finish(self, state: str, code: str) -> Connected:
-        """Exchange the code from the callback for tokens and store them."""
+    async def finish(
+        self, state: str, code: str, *, allow: Callable[[UUID], bool] | None = None
+    ) -> Connected:
+        """Exchange the code from the callback for tokens and store them.
+
+        allow: given the id of the user who started the flow, says whether this
+        callback may complete it (the browser's signed-in user is that user). The
+        pending flow is used up either way, so a refused attempt can't be retried."""
         pending, flow = await self.take_pending(state)
+        if allow is not None and not allow(pending.user_id):
+            raise OAuthError(
+                "wrong_browser",
+                "this approval came back to a browser that isn't signed in as the account "
+                "that asked for it; start again from your own account",
+            )
         client = _Client(**flow.client)
         data = {
             "grant_type": "authorization_code",

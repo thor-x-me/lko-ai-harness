@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -15,8 +16,16 @@ from harness.api.app import app
 from harness.bootstrap import Harness
 from harness.config import HarnessConfig, McpOAuthConfig
 from harness.db import SessionLocal
-from harness.identity import Identity, current_identity
+from harness.identity import (
+    API_SCOPE,
+    BROWSER_SCOPE,
+    Identity,
+    current_identity,
+    issue_token,
+    token_user,
+)
 from harness.policy import PolicyGate
+from harness.security import hash_password
 from harness.storage import McpOAuthPending, McpOAuthToken, User
 from harness.tools import ToolRegistry
 from harness.tools.mcp import McpTools, check_url, parse_catalog
@@ -142,7 +151,7 @@ def make_oauth(provider, **cfg) -> McpOAuth:
     return McpOAuth(
         McpOAuthConfig(**cfg),
         SessionLocal,
-        redirect_uri=REDIRECT,
+        base_url="http://test",
         check_url=lambda url: check_url(url, allow_private=False),
         http=lambda: httpx.AsyncClient(transport=httpx.MockTransport(provider.handle)),
     )
@@ -161,13 +170,13 @@ async def owner():
 
 
 async def connect(oauth, provider, user_id, server="gh", **kw):
-    url = await oauth.start(user_id, server, MCP_URL, **kw)
+    url = (await oauth.start(user_id, server, MCP_URL, **kw)).authorization_url
     return url, await oauth.finish(*provider.approve(url))
 
 
 async def test_full_flow_discovers_registers_and_exchanges_with_pkce(provider, owner):
     oauth = make_oauth(provider)
-    url = await oauth.start(owner.id, "gh", MCP_URL)
+    url = (await oauth.start(owner.id, "gh", MCP_URL)).authorization_url
 
     parts = urlsplit(url)
     q = {k: v[0] for k, v in parse_qs(parts.query).items()}
@@ -195,14 +204,14 @@ async def test_full_flow_discovers_registers_and_exchanges_with_pkce(provider, o
 
 async def test_state_is_single_use_and_expires(provider, owner):
     oauth = make_oauth(provider)
-    url = await oauth.start(owner.id, "gh", MCP_URL)
+    url = (await oauth.start(owner.id, "gh", MCP_URL)).authorization_url
     state, code = provider.approve(url)
     await oauth.finish(state, code)
     with pytest.raises(OAuthError) as err:
         await oauth.finish(state, code)
     assert err.value.code == "invalid_state"
 
-    url = await oauth.start(owner.id, "gh", MCP_URL)
+    url = (await oauth.start(owner.id, "gh", MCP_URL)).authorization_url
     async with SessionLocal() as db:
         await db.execute(
             update(McpOAuthPending)
@@ -217,7 +226,7 @@ async def test_state_is_single_use_and_expires(provider, owner):
 
 async def test_wrong_verifier_is_refused(provider, owner):
     oauth = make_oauth(provider)
-    url = await oauth.start(owner.id, "gh", MCP_URL)
+    url = (await oauth.start(owner.id, "gh", MCP_URL)).authorization_url
     state, code = provider.approve(url)
     provider.challenges[code] = "not-the-challenge"
     with pytest.raises(OAuthError) as err:
@@ -307,7 +316,8 @@ async def test_user_added_servers_cannot_point_discovery_at_private_addresses(pr
         await oauth.start(owner.id, "mine", MCP_URL, check=True)
     assert err.value.code == "unsafe_url" and "10.0.0.5" in str(err.value)
     # An admin's catalog server is trusted with its own metadata.
-    assert (await oauth.start(owner.id, "gh", MCP_URL)).startswith("http://10.0.0.5/authorize")
+    started = await oauth.start(owner.id, "gh", MCP_URL)
+    assert started.authorization_url.startswith("http://10.0.0.5/authorize")
 
 
 def oauth_cfg(**extra) -> HarnessConfig:
@@ -358,6 +368,14 @@ async def test_runs_send_the_bearer_token_once_connected(provider, owner, loads)
     assert conn["headers"]["Authorization"] == "Bearer at-2"
 
 
+async def launch(client, provider, launch_url):
+    """Open the launch link like a browser; returns the provider's (state, code)."""
+    assert launch_url.startswith("http://test/oauth/start/")
+    r = await client.get(launch_url)
+    assert r.status_code == 303, r.text
+    return provider.approve(r.headers["location"])
+
+
 @pytest.fixture
 async def client(provider, owner, loads):  # noqa: F811
     cfg = oauth_cfg()
@@ -386,7 +404,7 @@ async def test_api_connects_a_catalog_server_through_the_callback(client, provid
 
     r = await client.post("/mcp/catalog/gh/oauth")
     assert r.status_code == 200, r.text
-    state, code = provider.approve(r.json()["authorization_url"])
+    state, code = await launch(client, provider, r.json()["authorization_url"])
 
     r = await client.get("/oauth/callback", params={"state": state, "code": code})
     assert r.status_code == 200 and "gh is connected" in r.text
@@ -406,7 +424,7 @@ async def test_api_connects_a_catalog_server_through_the_callback(client, provid
 
 async def test_api_callback_reports_refusal_and_escapes_it(client, provider, owner):
     r = await client.post("/mcp/catalog/gh/oauth")
-    state, _ = provider.approve(r.json()["authorization_url"])
+    state, _ = await launch(client, provider, r.json()["authorization_url"])
     r = await client.get(
         "/oauth/callback",
         params={"state": state, "error": "access_denied", "error_description": "<b>no</b>"},
@@ -426,7 +444,7 @@ async def test_api_callback_can_redirect_to_the_app(client, provider):
     app.state.harness.mcp.cfg.mcp_oauth.return_url = "https://app.example/settings"
     try:
         r = await client.post("/mcp/catalog/gh/oauth")
-        state, code = provider.approve(r.json()["authorization_url"])
+        state, code = await launch(client, provider, r.json()["authorization_url"])
         r = await client.get("/oauth/callback", params={"state": state, "code": code})
     finally:
         app.state.harness.mcp.cfg.mcp_oauth.return_url = None
@@ -449,7 +467,7 @@ async def test_api_own_server_with_oauth(client, provider, owner):
     (server,) = (await client.get("/mcp/servers")).json()
     assert server["auth"] == "oauth" and server["oauth_connected"] is False
 
-    state, code = provider.approve(r.json()["authorization_url"])
+    state, code = await launch(client, provider, r.json()["authorization_url"])
     assert (await client.get("/oauth/callback", params={"state": state, "code": code})).is_success
     (server,) = (await client.get("/mcp/servers")).json()
     assert server["oauth_connected"] is True
@@ -467,3 +485,138 @@ async def test_api_own_server_with_oauth(client, provider, owner):
             select(func.count()).select_from(McpOAuthToken).where(McpOAuthToken.user_id == owner.id)
         )
     assert n == 0
+
+
+# --- multi_user: the browser must be signed in as the user who asked ---------------
+
+
+async def _user_with_password(password: str) -> User:
+    async with SessionLocal() as db:
+        u = User(username=f"test-{uuid.uuid4().hex[:8]}", password_hash=hash_password(password))
+        db.add(u)
+        await db.commit()
+        return u
+
+
+@pytest.fixture
+async def multi(provider, loads):  # noqa: F811
+    """An API client for `alice` with multi_user on, plus a second user `mallory`.
+    Yields (client, alice, mallory)."""
+    alice = await _user_with_password("alice-pw")
+    mallory = await _user_with_password("mallory-pw")
+    cfg = oauth_cfg(switches={"multi_user": True})
+    registry = ToolRegistry()
+    app.state.harness = Harness(
+        runtime=None,  # type: ignore[arg-type]
+        registry=registry,
+        gate=PolicyGate(cfg, SessionLocal),
+        mcp=McpTools(registry, cfg, SessionLocal, oauth=make_oauth(provider)),
+    )
+    app.dependency_overrides[current_identity] = lambda: Identity(
+        user_id=alice.id, username=alice.username, is_admin=False
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c, alice, mallory
+    app.dependency_overrides.clear()
+    del app.state.harness
+    async with SessionLocal() as db:
+        await db.execute(delete(User).where(User.id.in_([alice.id, mallory.id])))
+        await db.commit()
+
+
+def _browser():
+    """A separate browser: its own cookie jar."""
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+async def _sign_in(browser, launch_url, username, password, csrf=None):
+    r = await browser.get(launch_url)
+    assert r.status_code == 200 and "Sign in" in r.text
+    token = csrf if csrf is not None else re.search(r'name="csrf" value="([^"]+)"', r.text)[1]
+    return await browser.post(
+        launch_url, data={"csrf": token, "username": username, "password": password}
+    )
+
+
+async def test_launch_needs_the_starting_user_signed_in_in_that_browser(multi, provider):
+    client, alice, _ = multi
+    launch_url = (await client.post("/mcp/catalog/gh/oauth")).json()["authorization_url"]
+
+    async with _browser() as browser:
+        r = await _sign_in(browser, launch_url, alice.username, "alice-pw")
+        assert r.status_code == 303 and r.headers["location"].startswith(f"{ISSUER}/authorize")
+        cookie = r.headers["set-cookie"].lower()
+        assert "harness_browser=" in cookie and "path=/oauth" in cookie
+        assert "httponly" in cookie and "samesite=lax" in cookie
+
+        # Signed in now: the link goes straight on, and the callback completes.
+        r = await browser.get(launch_url)
+        assert r.status_code == 303
+        state, code = provider.approve(r.headers["location"])
+        r = await browser.get("/oauth/callback", params={"state": state, "code": code})
+        assert r.status_code == 200 and "gh is connected" in r.text
+
+        token = browser.cookies["harness_browser"]
+    async with SessionLocal() as db:
+        # The browser cookie is no API token.
+        assert await token_user(db, token, API_SCOPE) is None
+        assert (await token_user(db, token, BROWSER_SCOPE)).id == alice.id
+
+
+async def test_someone_else_cannot_approve_your_link(multi, provider):
+    client, _, mallory = multi
+    launch_url = (await client.post("/mcp/catalog/gh/oauth")).json()["authorization_url"]
+    async with _browser() as victim:
+        r = await _sign_in(victim, launch_url, mallory.username, "mallory-pw")
+        assert r.status_code == 403 and "another account" in r.text
+        assert "harness_browser" not in victim.cookies
+
+        r = await _sign_in(victim, launch_url, mallory.username, "wrong")
+        assert r.status_code == 401 and "Wrong username or password" in r.text
+
+
+async def test_callback_in_another_browser_is_refused_and_uses_up_the_flow(multi, provider):
+    client, alice, _ = multi
+    launch_url = (await client.post("/mcp/catalog/gh/oauth")).json()["authorization_url"]
+    async with _browser() as browser:
+        r = await _sign_in(browser, launch_url, alice.username, "alice-pw")
+        state, code = provider.approve(r.headers["location"])
+    async with _browser() as other:
+        r = await other.get("/oauth/callback", params={"state": state, "code": code})
+        assert r.status_code == 400 and "signed in as the account that asked" in r.text
+    assert provider.token_requests == []  # the code was never exchanged
+    async with _browser() as browser:  # and the state is gone, even for the right browser
+        r = await browser.get("/oauth/callback", params={"state": state, "code": code})
+        assert "expired" in r.text
+    assert (await client.get("/mcp/catalog")).json()[0]["connected"] is False
+
+
+async def test_sign_in_form_needs_its_csrf_cookie(multi):
+    client, alice, _ = multi
+    launch_url = (await client.post("/mcp/catalog/gh/oauth")).json()["authorization_url"]
+    async with _browser() as browser:
+        r = await _sign_in(browser, launch_url, alice.username, "alice-pw", csrf="forged")
+        assert r.status_code == 400 and "expired" in r.text
+    async with _browser() as hostile:  # a cross-site post carries no CSRF cookie
+        r = await hostile.post(
+            launch_url, data={"csrf": "x", "username": alice.username, "password": "alice-pw"}
+        )
+        assert r.status_code == 400 and "harness_browser" not in hostile.cookies
+
+
+async def test_a_browser_signed_in_as_someone_else_is_asked_again(multi, provider):
+    client, alice, mallory = multi
+    async with _browser() as browser:
+        async with SessionLocal() as db:
+            token = await issue_token(db, mallory.id, BROWSER_SCOPE)
+        browser.cookies.set("harness_browser", token, path="/oauth")
+        launch_url = (await client.post("/mcp/catalog/gh/oauth")).json()["authorization_url"]
+        r = await browser.get(launch_url)
+        assert r.status_code == 200 and "signed in as a different account" in r.text
+
+
+async def test_unknown_launch_link_says_so(multi):
+    async with _browser() as browser:
+        r = await browser.get(f"/oauth/start/{uuid.uuid4()}")
+        assert r.status_code == 400 and "expired" in r.text

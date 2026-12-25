@@ -199,7 +199,7 @@ class McpTools:
         self.oauth = oauth or McpOAuth(
             cfg.mcp_oauth,
             sessionmaker,
-            redirect_uri=get_settings().public_base_url.rstrip("/") + "/oauth/callback",
+            base_url=get_settings().public_base_url,
             check_url=self.check_user_url,
         )
         if ignored := self.ignored_env_credentials():

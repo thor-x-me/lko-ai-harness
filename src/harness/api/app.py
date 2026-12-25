@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-import html
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
-from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import (
-    HTMLResponse,
     JSONResponse,
-    RedirectResponse,
     Response,
     StreamingResponse,
 )
@@ -35,6 +31,7 @@ from harness.agent import (
 )
 from harness.agent.events import classify_error
 from harness.agent.runs import Run
+from harness.api import oauth_pages
 from harness.api import schemas as s
 from harness.bootstrap import Harness, build_harness
 from harness.db import SessionLocal, get_db
@@ -70,6 +67,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="GitHub Agent Harness", lifespan=lifespan)
+app.include_router(oauth_pages.router)
 
 
 @app.exception_handler(SessionBusy)
@@ -637,62 +635,17 @@ async def oauth_catalog_server(
     key: str, who: Identity = Depends(current_identity), h: Harness = Depends(harness)
 ) -> s.McpOAuthStartOut:
     """Start connecting a catalog server that uses OAuth. Open the returned URL in a
-    browser and approve; the provider then sends you to GET /oauth/callback."""
+    browser (api/oauth_pages.py): with multi_user on it asks you to sign in there, then
+    sends you to the provider to approve, and back to GET /oauth/callback."""
     entry = h.mcp.catalog.get(key)
     if entry is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such catalog server")
     if not entry.uses_oauth:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{key} does not use OAuth")
-    url = await h.mcp.oauth.start(
+    started = await h.mcp.oauth.start(
         who.user_id, key, entry.connection["url"], preset=entry.oauth_client
     )
-    return s.McpOAuthStartOut(server=key, authorization_url=url)
-
-
-@app.get("/oauth/callback", include_in_schema=False)
-async def oauth_callback(
-    state: str = "",
-    code: str = "",
-    error: str = "",
-    error_description: str = "",
-    h: Harness = Depends(harness),
-) -> Response:
-    """Where providers send the browser after the user approves (or refuses). Needs no
-    login: the one-time `state` says whose authorization this is."""
-    server = ""
-    try:
-        if not state:
-            raise OAuthError("invalid_state", "the provider sent no state")
-        if error:
-            pending, _ = await h.mcp.oauth.take_pending(state)
-            server = pending.server
-            raise OAuthError(
-                "access_denied" if error == "access_denied" else "provider_error",
-                f"{error}: {error_description}"[:300] if error_description else error[:300],
-            )
-        if not code:
-            raise OAuthError("invalid_request", "the provider sent no code")
-        done = await h.mcp.oauth.finish(state, code)
-        server = done.server
-        h.mcp.forget(done.user_id, done.server)
-    except OAuthError as exc:
-        return _oauth_result(h, server, ok=False, message=str(exc))
-    return _oauth_result(h, server, ok=True, message=f"{server} is connected.")
-
-
-def _oauth_result(h: Harness, server: str, *, ok: bool, message: str) -> Response:
-    if return_url := h.mcp.cfg.mcp_oauth.return_url:
-        query = {"server": server, "status": "connected" if ok else "error"}
-        if not ok:
-            query["message"] = message
-        sep = "&" if "?" in return_url else "?"
-        return RedirectResponse(f"{return_url}{sep}{urlencode(query)}", status_code=303)
-    title = "Connected" if ok else "Could not connect"
-    body = (
-        f"<!doctype html><meta charset=utf-8><title>{title}</title>"
-        f"<h1>{title}</h1><p>{html.escape(message)}</p><p>You can close this window.</p>"
-    )
-    return HTMLResponse(body, status_code=200 if ok else 400)
+    return s.McpOAuthStartOut(server=key, authorization_url=started.launch_url)
 
 
 def _may_add_servers(
@@ -812,9 +765,8 @@ async def add_mcp_server(
     if body.auth == "oauth":
         # Saved already, so a failure here leaves a server to retry with
         # POST /mcp/servers/{name}/oauth; the error says what went wrong.
-        out.authorization_url = await h.mcp.oauth.start(
-            who.user_id, body.name, body.url, check=True
-        )
+        started = await h.mcp.oauth.start(who.user_id, body.name, body.url, check=True)
+        out.authorization_url = started.launch_url
     return out
 
 
@@ -827,8 +779,8 @@ async def oauth_mcp_server(
         row = await _own_server(db, who, name)
     if row.auth != "oauth":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{name} does not use OAuth")
-    url = await h.mcp.oauth.start(who.user_id, name, row.url, check=True)
-    return s.McpOAuthStartOut(server=name, authorization_url=url)
+    started = await h.mcp.oauth.start(who.user_id, name, row.url, check=True)
+    return s.McpOAuthStartOut(server=name, authorization_url=started.launch_url)
 
 
 @app.patch("/mcp/servers/{name}", response_model=s.UserMcpServerOut)
