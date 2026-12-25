@@ -40,80 +40,6 @@
    "autoResize": true
   },
   {
-   "id": "cli",
-   "type": "rectangle",
-   "x": 460,
-   "y": 80,
-   "width": 100,
-   "height": 50,
-   "angle": 0,
-   "strokeColor": "#1e1e1e",
-   "backgroundColor": "#a5d8ff",
-   "fillStyle": "solid",
-   "strokeWidth": 2,
-   "strokeStyle": "solid",
-   "roughness": 1,
-   "opacity": 100,
-   "groupIds": [],
-   "frameId": null,
-   "roundness": {
-    "type": 3
-   },
-   "seed": 1002,
-   "version": 1,
-   "versionNonce": 2002,
-   "isDeleted": false,
-   "boundElements": [
-    {
-     "type": "text",
-     "id": "cli_t"
-    },
-    {
-     "type": "arrow",
-     "id": "cli-id"
-    }
-   ],
-   "updated": 1,
-   "link": null,
-   "locked": false
-  },
-  {
-   "id": "cli_t",
-   "type": "text",
-   "x": 496.56,
-   "y": 95.0,
-   "width": 26.880000000000003,
-   "height": 20.0,
-   "angle": 0,
-   "strokeColor": "#1e1e1e",
-   "backgroundColor": "transparent",
-   "fillStyle": "solid",
-   "strokeWidth": 2,
-   "strokeStyle": "solid",
-   "roughness": 1,
-   "opacity": 100,
-   "groupIds": [],
-   "frameId": null,
-   "roundness": null,
-   "seed": 1003,
-   "version": 1,
-   "versionNonce": 2003,
-   "isDeleted": false,
-   "boundElements": [],
-   "updated": 1,
-   "link": null,
-   "locked": false,
-   "text": "CLI",
-   "originalText": "CLI",
-   "fontSize": 16,
-   "fontFamily": 5,
-   "textAlign": "center",
-   "verticalAlign": "middle",
-   "containerId": "cli",
-   "lineHeight": 1.25,
-   "autoResize": true
-  },
-  {
    "id": "web",
    "type": "rectangle",
    "x": 580,
@@ -289,10 +215,6 @@
     {
      "type": "text",
      "id": "id_t"
-    },
-    {
-     "type": "arrow",
-     "id": "cli-id"
     },
     {
      "type": "arrow",
@@ -1784,56 +1706,6 @@
    "containerId": "ghc",
    "lineHeight": 1.25,
    "autoResize": true
-  },
-  {
-   "id": "cli-id",
-   "type": "arrow",
-   "x": 510.0,
-   "y": 134,
-   "width": 1.0,
-   "height": 62,
-   "angle": 0,
-   "strokeColor": "#1e1e1e",
-   "backgroundColor": "transparent",
-   "fillStyle": "solid",
-   "strokeWidth": 2,
-   "strokeStyle": "solid",
-   "roughness": 1,
-   "opacity": 100,
-   "groupIds": [],
-   "frameId": null,
-   "roundness": null,
-   "seed": 1049,
-   "version": 1,
-   "versionNonce": 2049,
-   "isDeleted": false,
-   "boundElements": [],
-   "updated": 1,
-   "link": null,
-   "locked": false,
-   "points": [
-    [
-     0,
-     0
-    ],
-    [
-     1.0,
-     62
-    ]
-   ],
-   "lastCommittedPoint": null,
-   "startBinding": {
-    "elementId": "cli",
-    "focus": 0,
-    "gap": 4
-   },
-   "endBinding": {
-    "elementId": "id",
-    "focus": 0,
-    "gap": 4
-   },
-   "startArrowhead": null,
-   "endArrowhead": "arrow"
   },
   {
    "id": "web-id",

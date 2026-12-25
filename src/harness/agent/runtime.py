@@ -1,4 +1,4 @@
-"""Runs the graph for an identity and session; shared by the API and the CLI."""
+"""Runs the graph for an identity and session; used by the API."""
 
 from __future__ import annotations
 

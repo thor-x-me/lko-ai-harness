@@ -1,4 +1,4 @@
-"""Typed events a run streams to clients (SSE in the API, rendered text in the CLI).
+"""Typed events a run streams to clients (served as SSE by the API).
 
 Every stream starts with `run_started` and ends with exactly one `done` or `error`:
 

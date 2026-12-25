@@ -15,9 +15,7 @@ uv sync                                   # install deps
 docker compose up -d --wait               # Postgres 18 on localhost:5434 (not 5432/5433)
 uv run alembic upgrade head               # apply migrations
 uv run alembic revision --autogenerate -m "msg"   # after editing storage/models.py
-uv run harness serve [--reload]           # API at http://127.0.0.1:8000/docs
-uv run harness chat                       # terminal chat as the built-in admin
-uv run harness tools                      # list registered tools (local + MCP)
+uv run uvicorn harness.api.app:app --reload   # API at http://127.0.0.1:8000/docs
 uv run pytest                             # all tests (Postgres must be running)
 uv run pytest tests/test_agent.py::test_risky_tool_pauses_for_approval_then_runs
 uv run ruff format . && uv run ruff check . --fix
@@ -27,7 +25,7 @@ Settings come from `.env` (see `.env.example`); harness behaviour comes from `co
 
 ## Architecture
 
-The request path is: API/CLI → `identity.current_identity` → `AgentRuntime` (`agent/runtime.py`) → compiled graph (`agent/graph.py`) → model (`llm.ModelRouter`) and tools (`ToolNode` wrapped by the policy gate). `bootstrap.build_harness()` wires all of it and is shared by the API lifespan and the CLI. Change wiring there, not in each entry point.
+The request path is: API → `identity.current_identity` → `AgentRuntime` (`agent/runtime.py`) → compiled graph (`agent/graph.py`) → model (`llm.ModelRouter`) and tools (`ToolNode` wrapped by the policy gate). `bootstrap.build_harness()` wires all of it for the API lifespan. Change wiring there.
 
 **Two switches** (`config/harness.yaml` → `switches`):
 - `multi_user` (`identity.py`). Off: every caller resolves to the built-in admin from `ADMIN_USERNAME`, created on demand. On: callers send a bearer token from `POST /auth/login`, and only its SHA-256 is stored in `auth_tokens`.
@@ -39,7 +37,7 @@ The request path is: API/CLI → `identity.current_identity` → `AgentRuntime` 
 
 **Human approval** happens in the `approve` node (agent → approve → tools), never in `guarded`: LangGraph re-runs a node from the top on resume, so an `interrupt()` inside the tools node would re-run tool calls that already ran. `approve` has no side effects. It calls `interrupt()` once per risky call, so a run pauses on one approval at a time, and it stores the answers in `AgentState.approvals`. `guarded` applies them (no answer counts as a no) and writes the audit row. A paused run returns `pending_approval` (from the `__interrupt__` key). `AgentRuntime.resume` sends `Command(resume={"approved": bool})`. `send` raises `ApprovalPending` while a session is paused, and `resume` raises `NothingPending` when it isn't (both 409). Hitting the step limit raises `StepLimitReached` (422). The `agent` node passes the history through `close_tool_calls`, so a run that died between the model and the tools (crash, cancel) can't break the session.
 
-**Streaming** (`AgentRuntime.stream` / `stream_resume`, `agent/events.py`). The same runs as `send`/`resume`, as typed `Event`s built from `graph.astream(stream_mode=["messages", "updates"])`: text and reasoning deltas come from `messages` (agent node only), while tool calls, tool results and interrupts come from `updates`, because streamed tool-call arguments arrive in fragments. Refusals raise before the first event (`run_started`); after it, failures become an `error` event through `classify_error`, which passes provider messages through and keeps unknown exceptions generic. `api/app.py::_sse` pulls the first event before returning the response, so refusals stay HTTP 409s. It runs the rest in a task feeding a queue, so it can send heartbeats, and cancels that task on disconnect. `AgentRuntime.history` (`GET /sessions/{id}/messages`) rebuilds the conversation from the checkpoint in the same shapes, whole instead of deltas (`user_message`, `thinking`, `text`, `tool_call`, `tool_result`, `approval_required`). The tool events come from the same `_step_events`, so live and replayed ones are identical. Tool names are mapped back with `tools.canonical_id`, not the run's tool set, so history still reads right after a server is removed. A new event type goes in the `events.py` docstring, `_step_events`/`_deltas`/`_history_events`, the CLI `render` and the README.
+**Streaming** (`AgentRuntime.stream` / `stream_resume`, `agent/events.py`). The same runs as `send`/`resume`, as typed `Event`s built from `graph.astream(stream_mode=["messages", "updates"])`: text and reasoning deltas come from `messages` (agent node only), while tool calls, tool results and interrupts come from `updates`, because streamed tool-call arguments arrive in fragments. Refusals raise before the first event (`run_started`); after it, failures become an `error` event through `classify_error`, which passes provider messages through and keeps unknown exceptions generic. `api/app.py::_sse` pulls the first event before returning the response, so refusals stay HTTP 409s. It runs the rest in a task feeding a queue, so it can send heartbeats, and cancels that task on disconnect. `AgentRuntime.history` (`GET /sessions/{id}/messages`) rebuilds the conversation from the checkpoint in the same shapes, whole instead of deltas (`user_message`, `thinking`, `text`, `tool_call`, `tool_result`, `approval_required`). The tool events come from the same `_step_events`, so live and replayed ones are identical. Tool names are mapped back with `tools.canonical_id`, not the run's tool set, so history still reads right after a server is removed. A new event type goes in the `events.py` docstring, `_step_events`/`_deltas`/`_history_events` and the README.
 
 **Per-run context vs. checkpointed state.** `AgentContext` (user, session, is_admin, grants) is passed as `context=` on every invoke/resume and is not saved. Conversation messages are checkpointed by `langgraph-checkpoint-postgres`, with thread_id = `AgentSession.id`. Grants are loaded fresh on each run.
 
@@ -68,7 +66,7 @@ The request path is: API/CLI → `identity.current_identity` → `AgentRuntime` 
 
 ## Known gaps
 
-- No Web UI yet; only the API and CLI.
+- No Web UI yet; only the API.
 - A stream ends when its client disconnects (the run is cancelled). There's no reconnecting to a run that's still going.
 - `check_url` resolves the host when a server is added and when it is loaded, but every tool call connects again. DNS rebinding between those steps isn't blocked.
 - The tool cache is in-process, so each worker loads a user's servers separately. An OAuth flow for MCP servers isn't implemented: only static headers and credentials.

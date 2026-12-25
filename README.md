@@ -4,7 +4,7 @@ A GitHub agent harness: a LangGraph agent loop behind an identity layer and a po
 with pluggable model providers and tools (MCP servers or local Python functions).
 
 ```
-CLI / Web UI / API
+Web UI / API
       │
   Identity ─────────── SWITCH 1 multi_user
       │
@@ -26,20 +26,19 @@ uv sync                          # install
 cp .env.example .env             # then fill in SECRET_KEY, model keys, GITHUB_TOKEN
 docker compose up -d --wait      # Postgres 18 on localhost:5434
 uv run alembic upgrade head      # app tables
-uv run harness serve             # http://127.0.0.1:8000/docs
+uv run uvicorn harness.api.app:app --reload   # http://127.0.0.1:8000/docs
 ```
 
 Generate `SECRET_KEY` with
 `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
 
-Other commands: `uv run harness chat` (terminal chat as admin), `uv run harness tools`
-(list registered tools), `uv run pytest` (needs the database running).
+Run the tests with `uv run pytest` (needs the database running).
 
 ## Layout
 
 | Path | Diagram box |
 | --- | --- |
-| `src/harness/api/app.py`, `cli.py` | CLI, API |
+| `src/harness/api/app.py` | API |
 | `src/harness/identity.py` | Identity + switch 1 |
 | `src/harness/agent/graph.py` | Agent loop |
 | `src/harness/llm.py` | Model layer (retries, fallback) |

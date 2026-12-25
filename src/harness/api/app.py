@@ -1,4 +1,4 @@
-"""HTTP API. Run with: uv run harness serve"""
+"""HTTP API. Run with: uv run uvicorn harness.api.app:app --reload"""
 
 from __future__ import annotations
 
