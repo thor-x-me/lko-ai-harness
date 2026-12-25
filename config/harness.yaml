@@ -9,7 +9,8 @@ switches:
   access_control: false
 
 models:
-  default: anthropic/claude-sonnet-5-5
+  # OpenRouter ids are openrouter/<vendor>/<model>, e.g. openrouter/openai/gpt-5.6-terra.
+  default: openrouter/anthropic/claude-sonnet-5.5
   fallback: null            # e.g. openai/gpt-5.2
   max_retries: 3
   # Adding a provider is one entry here. kind: openai | anthropic | google | openai_compatible
@@ -27,6 +28,10 @@ models:
       kind: openai_compatible
       base_url: https://dashscope-intl.aliyuncs.com/compatible-mode/v1
       api_key: ${QWEN_API_KEY}
+    openrouter:             # one key, hundreds of models: https://openrouter.ai/models
+      kind: openai_compatible
+      base_url: https://openrouter.ai/api/v1
+      api_key: ${OPENROUTER_API_KEY}
   # USD per million tokens, used for the usage table. Unlisted models record cost 0.
   pricing: {}
   #  anthropic/claude-sonnet-5-5: {input: 3.0, output: 15.0}
