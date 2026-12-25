@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from langchain_core.messages import BaseMessage, HumanMessage
+from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 
 from harness.agent.graph import AgentContext
@@ -24,7 +25,14 @@ class RunResult:
 
     @property
     def reply(self) -> str:
+        """The latest model text of this turn; "" if there is none yet (e.g. paused).
+
+        `messages` is the whole conversation, so stop at the user's message: an older
+        turn's answer must not be shown as this turn's reply.
+        """
         for msg in reversed(self.messages):
+            if msg.type == "human":
+                break
             if msg.type == "ai" and msg.content:
                 return msg.text if hasattr(msg, "text") else str(msg.content)
         return ""
@@ -36,6 +44,22 @@ class ToolSource(Protocol):
 
 class SessionBusy(Exception):
     """A run is already in progress for this session."""
+
+
+class ApprovalPending(Exception):
+    """The session is paused on a tool call; answer it before sending a new message."""
+
+    def __init__(self, pending: list[dict[str, Any]]):
+        super().__init__("an approval is pending for this session")
+        self.pending = pending
+
+
+class NothingPending(Exception):
+    """An approval answer arrived, but the session is not waiting for one."""
+
+
+class StepLimitReached(Exception):
+    """The run used up `agent.max_steps` model turns without finishing."""
 
 
 class AgentRuntime:
@@ -61,27 +85,47 @@ class AgentRuntime:
         )
 
     def _config(self, session_id: UUID) -> dict[str, Any]:
-        # Each agent->tools round trip is 2 steps.
+        # Each agent -> approve -> tools round trip is 3 steps.
         return {
             "configurable": {"thread_id": str(session_id)},
-            "recursion_limit": self.max_steps * 2,
+            "recursion_limit": self.max_steps * 3,
         }
 
-    async def _run(self, payload: Any, who: Identity, session_id: UUID) -> RunResult:
+    async def pending_approval(self, session_id: UUID) -> list[dict[str, Any]]:
+        """The tool calls this session is paused on, if any."""
+        state = await self.graph.aget_state(self._config(session_id))
+        return [i.value for i in state.interrupts]
+
+    async def _run(
+        self, payload: Any, who: Identity, session_id: UUID, *, resuming: bool
+    ) -> RunResult:
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         if lock.locked():
             raise SessionBusy(str(session_id))
         async with lock:
-            out = await self.graph.ainvoke(
-                payload,
-                config=self._config(session_id),
-                context=await self._context(who, session_id),
-            )
+            # Checked under the lock, so a concurrent run can't change the answer.
+            pending = await self.pending_approval(session_id)
+            if pending and not resuming:
+                # A new message now would leave the paused tool calls unanswered.
+                raise ApprovalPending(pending)
+            if resuming and not pending:
+                raise NothingPending(str(session_id))
+            try:
+                out = await self.graph.ainvoke(
+                    payload,
+                    config=self._config(session_id),
+                    context=await self._context(who, session_id),
+                )
+            except GraphRecursionError as exc:
+                # The session stays usable: the agent node closes unanswered tool calls.
+                raise StepLimitReached(str(session_id)) from exc
         pending = [i.value for i in out.get("__interrupt__", [])]
         return RunResult(messages=out.get("messages", []), pending_approval=pending)
 
     async def send(self, who: Identity, session_id: UUID, text: str) -> RunResult:
-        return await self._run({"messages": [HumanMessage(text)]}, who, session_id)
+        return await self._run({"messages": [HumanMessage(text)]}, who, session_id, resuming=False)
 
     async def resume(self, who: Identity, session_id: UUID, approved: bool) -> RunResult:
-        return await self._run(Command(resume={"approved": approved}), who, session_id)
+        return await self._run(
+            Command(resume={"approved": approved}), who, session_id, resuming=True
+        )

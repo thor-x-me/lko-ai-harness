@@ -48,6 +48,7 @@ def chat(session: str | None = typer.Option(None, help="Resume an existing sessi
     """Chat with the agent in the terminal, as the built-in admin user."""
 
     async def main() -> None:
+        from harness.agent import StepLimitReached
         from harness.bootstrap import build_harness
         from harness.db import SessionLocal
         from harness.identity import Identity, ensure_admin
@@ -66,6 +67,20 @@ def chat(session: str | None = typer.Option(None, help="Resume an existing sessi
         typer.echo(f"session {session_id}  (Ctrl-D to quit)")
 
         async with build_harness() as h:
+
+            async def answer(pending: list[dict]) -> None:
+                # Approvals come one at a time; each answer may pause on the next.
+                while pending:
+                    req = pending[0]
+                    ok = typer.confirm(f"approve {req['tool']} {req['args']}?")
+                    result = await h.runtime.resume(who, session_id, ok)
+                    pending = result.pending_approval
+                typer.echo(f"agent> {result.reply}")
+
+            # A resumed session may have been left paused on an approval.
+            if pending := await h.runtime.pending_approval(session_id):
+                await answer(pending)
+
             while True:
                 try:
                     text = (await asyncio.to_thread(input, "you> ")).strip()
@@ -73,12 +88,15 @@ def chat(session: str | None = typer.Option(None, help="Resume an existing sessi
                     break
                 if not text:
                     continue
-                result = await h.runtime.send(who, session_id, text)
-                while result.pending_approval:
-                    req = result.pending_approval[0]
-                    ok = typer.confirm(f"approve {req['tool']} {req['args']}?")
-                    result = await h.runtime.resume(who, session_id, ok)
-                typer.echo(f"agent> {result.reply}")
+                try:
+                    result = await h.runtime.send(who, session_id, text)
+                except StepLimitReached:
+                    typer.echo("agent> (stopped: step limit reached; send a message to continue)")
+                    continue
+                if result.pending_approval:
+                    await answer(result.pending_approval)
+                else:
+                    typer.echo(f"agent> {result.reply}")
 
     asyncio.run(main())
 

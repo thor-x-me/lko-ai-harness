@@ -15,7 +15,14 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from harness.agent import AgentRuntime, RunResult, SessionBusy
+from harness.agent import (
+    AgentRuntime,
+    ApprovalPending,
+    NothingPending,
+    RunResult,
+    SessionBusy,
+    StepLimitReached,
+)
 from harness.api import schemas as s
 from harness.bootstrap import Harness, build_harness
 from harness.db import SessionLocal, get_db
@@ -43,6 +50,37 @@ async def session_busy(_: Request, exc: SessionBusy) -> JSONResponse:
     return JSONResponse(
         {"detail": "a run is already in progress for this session"},
         status_code=status.HTTP_409_CONFLICT,
+    )
+
+
+@app.exception_handler(ApprovalPending)
+async def approval_pending(_: Request, exc: ApprovalPending) -> JSONResponse:
+    return JSONResponse(
+        {
+            "detail": "this session is waiting for an approval; "
+            "answer it at POST /sessions/{id}/approval first",
+            "pending_approval": exc.pending,
+        },
+        status_code=status.HTTP_409_CONFLICT,
+    )
+
+
+@app.exception_handler(NothingPending)
+async def nothing_pending(_: Request, exc: NothingPending) -> JSONResponse:
+    return JSONResponse(
+        {"detail": "this session is not waiting for an approval"},
+        status_code=status.HTTP_409_CONFLICT,
+    )
+
+
+@app.exception_handler(StepLimitReached)
+async def step_limit(_: Request, exc: StepLimitReached) -> JSONResponse:
+    return JSONResponse(
+        {
+            "detail": "the agent reached its step limit (agent.max_steps) before finishing; "
+            "send another message to continue"
+        },
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
     )
 
 

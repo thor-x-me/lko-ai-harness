@@ -37,7 +37,7 @@ The request path is: API/CLI → `identity.current_identity` → `AgentRuntime` 
 
 **Tool naming.** The canonical id is `server.tool` (`github.merge_pull_request`). It's used in grants, approval patterns and `audit_log`. Model APIs reject dots, so `ToolRegistry.add` renames the `BaseTool` to `server__tool`. Use `registry.by_model_name()` to map back. Local tools are registered under server `local`.
 
-**Human approval** uses LangGraph `interrupt()` inside `guarded`. A paused run returns `pending_approval` (from the `__interrupt__` key). `AgentRuntime.resume` sends `Command(resume={"approved": bool})`. Audit rows are written only after the decision, so the replayed node doesn't log twice.
+**Human approval** happens in the `approve` node (agent → approve → tools), never in `guarded`: LangGraph re-runs a node from the top on resume, so an `interrupt()` inside the tools node would re-run tool calls that already ran. `approve` has no side effects. It calls `interrupt()` once per risky call, so a run pauses on one approval at a time, and it stores the answers in `AgentState.approvals`. `guarded` applies them (no answer counts as a no) and writes the audit row. A paused run returns `pending_approval` (from the `__interrupt__` key). `AgentRuntime.resume` sends `Command(resume={"approved": bool})`. `send` raises `ApprovalPending` while a session is paused, and `resume` raises `NothingPending` when it isn't (both 409). Hitting the step limit raises `StepLimitReached` (422). The `agent` node passes the history through `close_tool_calls`, so a run that died between the model and the tools (crash, cancel) can't break the session.
 
 **Per-run context vs. checkpointed state.** `AgentContext` (user, session, is_admin, grants) is passed as `context=` on every invoke/resume and is not saved. Conversation messages are checkpointed by `langgraph-checkpoint-postgres`, with thread_id = `AgentSession.id`. Grants are loaded fresh on each run.
 
@@ -69,4 +69,3 @@ The request path is: API/CLI → `identity.current_identity` → `AgentRuntime` 
 - `check_url` resolves the host when a server is added and when it is loaded, but every tool call connects again. DNS rebinding between those steps isn't blocked.
 - The tool cache is in-process, so each worker loads a user's servers separately. An OAuth flow for MCP servers isn't implemented: only static headers and credentials.
 - The per-session run lock is in-process. With several workers, two runs on one session can still overlap unless a session always goes to the same worker.
-- Several approval interrupts from parallel tool calls in one turn haven't been tested.

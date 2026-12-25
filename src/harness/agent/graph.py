@@ -1,22 +1,26 @@
 """Agent loop (LangGraph): plan, call tools, repeat.
 
-    START -> agent --(tool calls?)--> tools -> agent ... -> END
+    START -> agent --(tool calls?)--> approve -> tools -> agent ... -> END
 
 - Each run carries its own tool set in `AgentContext.tools` (shared tools plus the
   user's own MCP servers), resolved by `tools.mcp.McpTools`.
 - `agent` binds only the tools the policy gate lets this user see.
-- `tools` re-checks every call at execution (grants + argument rules),
-  pauses for human approval on risky tools, and writes the audit log.
+- `approve` asks a human about each risky call, one `interrupt()` at a time, and
+  stores the answers. It has no side effects, because LangGraph re-runs a node from
+  the top on resume; asking inside `tools` would re-run the calls that already ran.
+- `tools` re-checks every call at execution (grants + argument rules), applies the
+  stored approvals, and writes the audit log.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
-from langgraph.graph import START, MessagesState, StateGraph
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
@@ -40,8 +44,32 @@ class AgentContext:
     tools: dict[str, RegisteredTool] = field(default_factory=dict)  # by model-facing name
 
 
+class AgentState(MessagesState):
+    # tool_call_id -> the human's answer, for the tool calls of the latest model turn.
+    approvals: dict[str, bool]
+
+
+NOT_RUN = "this tool call was not run: the run stopped before it finished"
+
+
 def _tool_error(call: dict[str, Any], text: str) -> ToolMessage:
     return ToolMessage(content=text, tool_call_id=call["id"], name=call["name"], status="error")
+
+
+def close_tool_calls(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
+    """Give every tool call a result, so the history is one the providers accept.
+
+    A run that stopped between the model asking for tools and the tools answering
+    (step limit, crash) leaves calls with no ToolMessage. Providers reject such a
+    history, so without this every later message in the session would fail.
+    """
+    answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+    out: list[BaseMessage] = []
+    for msg in messages:
+        out.append(msg)
+        if isinstance(msg, AIMessage):
+            out.extend(_tool_error(c, NOT_RUN) for c in msg.tool_calls if c["id"] not in answered)
+    return out
 
 
 def build_graph(
@@ -67,13 +95,12 @@ def build_graph(
             )
             await db.commit()
 
-    async def agent(state: MessagesState, runtime: Runtime[AgentContext]) -> dict[str, Any]:
+    async def agent(state: AgentState, runtime: Runtime[AgentContext]) -> dict[str, Any]:
         ctx = runtime.context
         visible = gate.visible(list(ctx.tools.values()), ctx.grants, ctx.is_admin)
         model = router.with_tools([t.tool for t in visible])
-        reply: AIMessage = await model.ainvoke(
-            [SystemMessage(agent_cfg.system_prompt), *state["messages"]]
-        )
+        history = close_tool_calls(state["messages"])
+        reply: AIMessage = await model.ainvoke([SystemMessage(agent_cfg.system_prompt), *history])
 
         usage = reply.usage_metadata or {}
         model_id = router.primary_id
@@ -93,6 +120,27 @@ def build_graph(
             await db.commit()
         return {"messages": [reply]}
 
+    async def approve(state: AgentState, runtime: Runtime[AgentContext]) -> dict[str, Any]:
+        """Ask about each call that needs approval, one at a time.
+
+        On resume this node runs again from the top: the interrupts already answered
+        return their answers in order, and the next unanswered one pauses the run.
+        """
+        ctx = runtime.context
+        last = state["messages"][-1]
+        approvals: dict[str, bool] = {}
+        for call in getattr(last, "tool_calls", []):
+            entry = ctx.tools.get(call["name"])
+            if entry is None:
+                continue
+            args = call.get("args") or {}
+            if gate.check(entry, args, ctx.grants, ctx.is_admin) is Verdict.NEEDS_APPROVAL:
+                answer = interrupt({"tool": entry.id, "args": args, "tool_call_id": call["id"]})
+                approvals[call["id"]] = answer is True or (
+                    isinstance(answer, dict) and bool(answer.get("approved"))
+                )
+        return {"approvals": approvals}
+
     async def guarded(request, execute):
         ctx: AgentContext = request.runtime.context
         call = request.tool_call
@@ -110,8 +158,8 @@ def build_graph(
 
         decision = "allowed"
         if verdict is Verdict.NEEDS_APPROVAL:
-            answer = interrupt({"tool": entry.id, "args": args, "tool_call_id": call["id"]})
-            approved = answer is True or (isinstance(answer, dict) and answer.get("approved"))
+            # Decided in `approve`. No answer on record counts as a no.
+            approved = (request.state.get("approvals") or {}).get(call["id"], False)
             if not approved:
                 await audit(ctx, entry.id, "rejected", {"args": args})
                 return _tool_error(call, f"a human rejected the call to {entry.id}")
@@ -128,10 +176,12 @@ def build_graph(
         handle_tool_errors=True,
     )
 
-    graph = StateGraph(MessagesState, context_schema=AgentContext)
+    graph = StateGraph(AgentState, context_schema=AgentContext)
     graph.add_node("agent", agent)
+    graph.add_node("approve", approve)
     graph.add_node("tools", tools)
     graph.add_edge(START, "agent")
-    graph.add_conditional_edges("agent", tools_condition)
+    graph.add_conditional_edges("agent", tools_condition, {"tools": "approve", END: END})
+    graph.add_edge("approve", "tools")
     graph.add_edge("tools", "agent")
     return graph.compile(checkpointer=checkpointer)
