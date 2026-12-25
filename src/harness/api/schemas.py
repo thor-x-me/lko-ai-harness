@@ -38,6 +38,32 @@ class ModelsOut(BaseModel):
     allowed: list[str]  # globs over model ids, e.g. "openrouter/*"; the default is always ok
 
 
+class ApiKeyIn(BaseModel):
+    api_key: str = Field(min_length=1)
+    # A model of this provider to test the key with (one call, a few tokens), from
+    # GET /models. The key is saved only if the call succeeds.
+    model: str
+
+
+class ApiKeyCheckOut(BaseModel):
+    provider: str
+    model: str  # the model the key was tested with
+    input_tokens: int  # what the test call used, billed to your key
+    output_tokens: int
+
+
+class ApiKeyCheckFailed(BaseModel):
+    detail: str
+    code: str  # provider_auth (key rejected), provider_error, rate_limited, timeout, ...
+    retryable: bool
+
+
+class ApiKeyOut(BaseModel):
+    provider: str
+    byok: Literal["optional", "required"]  # required: you must add a key to use it
+    has_key: bool  # the key itself is never returned
+
+
 class ModelPrefIn(BaseModel):
     model: str | None  # None = the configured default
 

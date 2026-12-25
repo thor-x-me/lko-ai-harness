@@ -192,4 +192,5 @@ class Usage(Base):
     model: Mapped[str] = mapped_column(String(200))
     input_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
     output_tokens: Mapped[int] = mapped_column(Integer, server_default="0")
+    own_key: Mapped[bool] = mapped_column(server_default=text("false"))  # user's API key
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default="0")

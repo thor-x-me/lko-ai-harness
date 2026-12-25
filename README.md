@@ -139,5 +139,16 @@ Run the tests with `uv run pytest` (needs the database running).
   uses the session's choice, then the user's, then the default. A choice that's no longer
   allowed falls back. Responses report the model used (`model` in `/messages` replies and in
   the `run_started` and `done` events).
+- Users' own API keys: set `byok: optional` or `byok: required` on a provider in
+  `config/harness.yaml`. `GET /me/keys` lists those providers and whether you've added a key.
+  `PUT /me/keys/{provider} {"api_key": "...", "model": "<a model of that provider>"}` first
+  tests the key with one small call to that model (16 output tokens at most, billed to your
+  key and recorded in `usage`). The key is saved, encrypted, only if the call succeeds. If it
+  fails you get a 422 with the provider's reason and a `code` (`provider_auth` for a rejected
+  key, `timeout`, `rate_limited`, ...), and any key you had stays. Keys are never returned,
+  and `DELETE` removes one. Your key is then used for that provider's models. With `required`,
+  a run on that provider without your key gets a 422 that names the provider, and the
+  fallback model is never used to charge the operator instead. `usage.own_key` records which
+  calls ran on a user's key.
 - Every tool decision goes to `audit_log`; every model call goes to `usage` (tokens, and cost if
   `models.pricing` lists the model).

@@ -30,7 +30,7 @@ class GatedRouter:
     def __init__(self, gate):
         self.gate = gate
 
-    def with_tools(self, _tools, model_id=None):
+    def with_tools(self, _tools, model_id=None, **_):
         async def reply(_msgs):
             await self.gate()
             return AIMessage(content="done")

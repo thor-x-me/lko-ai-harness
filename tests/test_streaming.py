@@ -90,7 +90,7 @@ class StreamingRouter:
     def __init__(self, script: list[Turn]):
         self.model = StreamingFake(script=list(script))
 
-    def with_tools(self, _tools, model_id=None):
+    def with_tools(self, _tools, model_id=None, **_):
         return self.model
 
     def cost(self, *_):

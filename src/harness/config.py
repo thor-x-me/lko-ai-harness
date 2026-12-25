@@ -48,6 +48,10 @@ class ProviderConfig(BaseModel):
     api_key: str | None = None
     base_url: str | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
+    # Users' own API keys (PUT /me/keys/{provider}). off: the operator's key only.
+    # optional: the user's key if they set one, else the operator's. required: users
+    # must bring their own; the operator's key (api_key may be empty) is never used.
+    byok: Literal["off", "optional", "required"] = "off"
 
 
 class Pricing(BaseModel):

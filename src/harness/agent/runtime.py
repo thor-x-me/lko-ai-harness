@@ -52,6 +52,18 @@ class SkillSource(Protocol):
     async def skills_for(self, user_id: UUID) -> dict[str, Skill]: ...
 
 
+class KeySource(Protocol):
+    async def keys_for(self, user_id: UUID) -> dict[str, str]: ...
+
+
+class MissingApiKey(Exception):
+    """The run's model needs the user's own API key for its provider, and they have none."""
+
+    def __init__(self, provider: str):
+        super().__init__(f"no API key for {provider}")
+        self.provider = provider
+
+
 class SessionBusy(Exception):
     """A run is already in progress for this session."""
 
@@ -81,9 +93,11 @@ class AgentRuntime:
         max_steps: int,
         skills: SkillSource | None = None,
         models: ModelChoices | None = None,
+        keys: KeySource | None = None,
     ):
         self.skills = skills
         self.models = models
+        self.keys = keys
         self.graph = graph
         self.gate = gate
         self.tools = tools
@@ -97,6 +111,11 @@ class AgentRuntime:
         self, who: Identity, session_id: UUID, session_model: str | None = None
     ) -> AgentContext:
         grants = await self.gate.grants_for(who.user_id) if self.gate.enforcing else []
+        # The session's choice, else the user's, else the default.
+        model = self.models.resolve(session_model, who.model) if self.models else None
+        api_keys = await self.keys.keys_for(who.user_id) if self.keys else {}
+        if model and self.models and (provider := self.models.missing_key(model, api_keys)):
+            raise MissingApiKey(provider)
         own_servers = self.gate.own_servers_allowed(who.is_admin, who.can_add_mcp_servers)
         tools = await self.tools.tools_for(who.user_id, own_servers=own_servers)
         skills = await self.skills.skills_for(who.user_id) if self.skills else {}
@@ -106,8 +125,8 @@ class AgentRuntime:
             user_id=who.user_id,
             session_id=session_id,
             is_admin=who.is_admin,
-            # The session's choice, else the user's, else the default.
-            model=self.models.resolve(session_model, who.model) if self.models else None,
+            model=model,
+            api_keys=api_keys,
             own_servers=own_servers,
             skills=skills,
             grants=grants,

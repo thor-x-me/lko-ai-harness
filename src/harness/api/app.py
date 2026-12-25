@@ -22,18 +22,30 @@ from harness.agent import (
     AgentRuntime,
     ApprovalPending,
     Event,
+    MissingApiKey,
     NothingPending,
     RunResult,
     SessionBusy,
     StepLimitReached,
 )
+from harness.agent.events import classify_error
 from harness.api import schemas as s
 from harness.bootstrap import Harness, build_harness
 from harness.db import SessionLocal, get_db
 from harness.identity import Identity, current_identity, ensure_admin, login
+from harness.keys import credential_name
+from harness.llm import provider_of
 from harness.security import encrypt, hash_password
 from harness.skills import SkillStore
-from harness.storage import AgentSession, Credential, Grant, User, UserMcpServer, UserSkill
+from harness.storage import (
+    AgentSession,
+    Credential,
+    Grant,
+    Usage,
+    User,
+    UserMcpServer,
+    UserSkill,
+)
 from harness.tools import RegisteredTool
 from harness.tools.mcp import custom_connection, fill_credentials
 
@@ -67,6 +79,18 @@ async def approval_pending(_: Request, exc: ApprovalPending) -> JSONResponse:
             "pending_approval": exc.pending,
         },
         status_code=status.HTTP_409_CONFLICT,
+    )
+
+
+@app.exception_handler(MissingApiKey)
+async def missing_api_key(_: Request, exc: MissingApiKey) -> JSONResponse:
+    return JSONResponse(
+        {
+            "detail": f"{exc.provider} needs your own API key; add it with "
+            f"PUT /me/keys/{exc.provider}, or pick another model",
+            "provider": exc.provider,
+        },
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
     )
 
 
@@ -168,6 +192,102 @@ async def me(who: Identity = Depends(current_identity), h: Harness = Depends(har
         model=who.model,
         effective_model=h.models.resolve(who.model) if h.models else None,
     )
+
+
+# --- Your own API keys (providers with byok: optional | required) ------------------
+
+
+def _key_provider(provider: str, h: Harness) -> str:
+    if h.keys is None or not h.keys.accepts(provider):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{provider} does not take your own API key")
+    return provider
+
+
+@app.get("/me/keys", response_model=list[s.ApiKeyOut])
+async def list_my_keys(
+    who: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> list[s.ApiKeyOut]:
+    """Providers that take your own API key, and whether you've added one."""
+    if h.keys is None:
+        return []
+    have = await h.keys.keys_for(who.user_id)
+    return [
+        s.ApiKeyOut(provider=p, byok=h.keys.cfg.providers[p].byok, has_key=p in have)
+        for p in h.keys.providers
+    ]
+
+
+@app.put(
+    "/me/keys/{provider}",
+    response_model=s.ApiKeyCheckOut,
+    responses={422: {"model": s.ApiKeyCheckFailed, "description": "the key didn't work"}},
+)
+async def put_my_key(
+    provider: str,
+    body: s.ApiKeyIn,
+    who: Identity = Depends(current_identity),
+    h: Harness = Depends(harness),
+) -> s.ApiKeyCheckOut | JSONResponse:
+    """Use your own key for this provider. It is tested first with one small call to
+    `model` (billed to your key) and saved, encrypted, only if that call succeeds.
+    The key is never returned."""
+    _key_provider(provider, h)
+    if provider_of(body.model) != provider:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, f"{body.model!r} is not a {provider} model"
+        )
+    _check_model(h, body.model)
+    if h.router is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "models are not configured")
+
+    # A network call of up to KEY_CHECK_TIMEOUT: no DB connection is held through it.
+    try:
+        reply = await h.router.check_key(body.model, body.api_key)
+    except Exception as exc:  # noqa: BLE001 - reported to the user, nothing saved
+        failed = classify_error(exc).data
+        return JSONResponse(
+            s.ApiKeyCheckFailed(
+                detail=f"the key didn't work with {body.model}: {failed['message']}",
+                code=failed["code"],
+                retryable=failed["retryable"],
+            ).model_dump(),
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    usage = reply.usage_metadata or {}
+    tokens_in, tokens_out = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+    async with SessionLocal() as db:
+        await _upsert_credential(db, who.user_id, credential_name(provider), body.api_key)
+        db.add(
+            Usage(
+                user_id=who.user_id,
+                model=body.model,
+                input_tokens=tokens_in,
+                output_tokens=tokens_out,
+                own_key=True,
+                cost_usd=h.router.cost(body.model, tokens_in, tokens_out),
+            )
+        )
+        await db.commit()
+    return s.ApiKeyCheckOut(
+        provider=provider, model=body.model, input_tokens=tokens_in, output_tokens=tokens_out
+    )
+
+
+@app.delete("/me/keys/{provider}", status_code=204)
+async def delete_my_key(
+    provider: str,
+    who: Identity = Depends(current_identity),
+    h: Harness = Depends(harness),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    _key_provider(provider, h)
+    await db.execute(
+        delete(Credential).where(
+            Credential.user_id == who.user_id, Credential.name == credential_name(provider)
+        )
+    )
+    await db.commit()
 
 
 @app.get("/models", response_model=s.ModelsOut)

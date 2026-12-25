@@ -13,6 +13,7 @@ from psycopg_pool import AsyncConnectionPool
 from harness.agent import AgentRuntime, build_graph
 from harness.config import get_config, get_settings
 from harness.db import SessionLocal
+from harness.keys import UserKeys
 from harness.llm import ModelChoices, ModelRouter
 from harness.policy import PolicyGate
 from harness.skills import SkillStore
@@ -28,6 +29,8 @@ class Harness:
     mcp: McpTools
     skills: SkillStore | None = None
     models: ModelChoices | None = None
+    keys: UserKeys | None = None
+    router: ModelRouter | None = None
 
 
 @asynccontextmanager
@@ -57,6 +60,7 @@ async def build_harness() -> AsyncIterator[Harness]:
     gate = PolicyGate(cfg, SessionLocal)
     router = ModelRouter(cfg.models)
     models = ModelChoices(cfg.models)
+    keys = UserKeys(cfg.models, SessionLocal)
     skills = SkillStore(cfg.skills, SessionLocal)
 
     async with open_checkpointer() as checkpointer:
@@ -70,11 +74,19 @@ async def build_harness() -> AsyncIterator[Harness]:
         )
         yield Harness(
             runtime=AgentRuntime(
-                graph, gate, mcp, cfg.agent.max_steps, skills=skills, models=models
+                graph,
+                gate,
+                mcp,
+                cfg.agent.max_steps,
+                skills=skills,
+                models=models,
+                keys=keys,
             ),
             registry=registry,
             gate=gate,
             mcp=mcp,
             skills=skills,
             models=models,
+            keys=keys,
+            router=router,
         )

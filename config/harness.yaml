@@ -17,6 +17,9 @@ models:
   allowed: []               # e.g. ["openrouter/*", "anthropic/claude-*"]
   max_retries: 3
   # Adding a provider is one entry here. kind: openai | anthropic | google | openai_compatible
+  # byok (users' own API keys, PUT /me/keys/{provider}): off (default, the key below only),
+  # optional (the user's key if they added one, else the key below), or required (users
+  # must bring their own; api_key can be left empty).
   providers:
     anthropic:
       kind: anthropic

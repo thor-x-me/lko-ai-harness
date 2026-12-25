@@ -49,10 +49,12 @@ class ScriptedRouter:
         self.seen_tools: list[list[str]] = []
         self.inputs: list[list] = []  # the messages each model call received
         self.models: list[str | None] = []  # the model id each call asked for
+        self.keys: list[dict] = []  # the user's API keys each call got
 
-    def with_tools(self, tools, model_id=None):
+    def with_tools(self, tools, model_id=None, keys=None, **_):
         self.seen_tools.append([t.name for t in tools])
         self.models.append(model_id)
+        self.keys.append(dict(keys or {}))
 
         def reply(msgs):
             self.inputs.append(list(msgs))
