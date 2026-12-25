@@ -169,6 +169,7 @@ class McpCatalogOut(BaseModel):
     description: str
     credentials: list[str]  # names the user supplies to connect; empty = shared by everyone
     connected: bool
+    oauth: bool  # connects with OAuth: POST /mcp/catalog/{key}/oauth
     # Connected through a credential that isn't the user's own (shared by an admin, or
     # the environment in single-user mode): calls act as that account, not the user.
     uses_shared_credentials: bool
@@ -181,6 +182,14 @@ class McpCredentialsIn(BaseModel):
 class McpToolsOut(BaseModel):
     server: str
     tools: list[str]
+    # Set when the server uses OAuth and the user still has to approve access: open it
+    # in a browser. The tools are listed on the first run after that.
+    authorization_url: str | None = None
+
+
+class McpOAuthStartOut(BaseModel):
+    server: str
+    authorization_url: str  # open in a browser; valid for mcp_oauth.state_ttl_seconds
 
 
 class UserMcpServerIn(BaseModel):
@@ -188,6 +197,8 @@ class UserMcpServerIn(BaseModel):
     transport: Literal["streamable_http", "sse"] = "streamable_http"
     url: str
     headers: dict[str, str] = Field(default_factory=dict)  # put secrets here, not in the url
+    # "oauth": saved without connecting, and the response has an authorization_url.
+    auth: Literal["headers", "oauth"] = "headers"
 
 
 class UserMcpServerPatch(BaseModel):
@@ -201,5 +212,7 @@ class UserMcpServerOut(BaseModel):
     transport: str
     url: str
     header_names: list[str]  # values are never returned
+    auth: str
+    oauth_connected: bool | None  # None for servers that use headers
     enabled: bool
     last_error: str | None

@@ -50,6 +50,10 @@ models:
 #   set (PUT /admin/credentials/{name}), then, with multi_user off only, to the
 #   environment variable NAME. With multi_user on the environment is never used, so
 #   one operator token in .env can't make every user act as that account.
+# - With auth: oauth: per-user. Each user approves access in a browser
+#   (POST /mcp/catalog/{key}/oauth). The harness registers itself as an OAuth client
+#   unless you give one it was registered as:
+#     oauth: {client_id: ..., client_secret: ${GH_OAUTH_SECRET}, scopes: [repo]}
 mcp_servers:
   github:
     title: GitHub
@@ -70,6 +74,13 @@ custom_mcp_servers:
   allow_private_networks: false        # refuse URLs resolving to loopback/private/link-local
   require_approval: false              # true: every call to a user-added tool needs a yes
   max_per_user: 20
+
+# OAuth for MCP servers. Providers send the browser back to
+# <PUBLIC_BASE_URL>/oauth/callback (set PUBLIC_BASE_URL in .env).
+mcp_oauth:
+  client_name: lko-ai-harness   # shown on providers' consent screens
+  return_url: null              # e.g. https://app.example/settings; null: a plain result page
+  state_ttl_seconds: 600        # how long an authorization link stays valid
 
 # Skills: SKILL.md files (front matter with name + description, then instructions).
 # Each run lists the user's skills by name and description; the agent loads one with

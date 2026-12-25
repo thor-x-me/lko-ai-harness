@@ -1,0 +1,469 @@
+"""OAuth for MCP servers, against a fake MCP server and authorization server."""
+
+import base64
+import hashlib
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import httpx
+import pytest
+from sqlalchemy import delete, func, select, update
+
+from harness.api.app import app
+from harness.bootstrap import Harness
+from harness.config import HarnessConfig, McpOAuthConfig
+from harness.db import SessionLocal
+from harness.identity import Identity, current_identity
+from harness.policy import PolicyGate
+from harness.storage import McpOAuthPending, McpOAuthToken, User
+from harness.tools import ToolRegistry
+from harness.tools.mcp import McpTools, check_url, parse_catalog
+from harness.tools.oauth import McpOAuth, OAuthError, PresetClient
+from tests.test_mcp import loads  # noqa: F401  (fixture)
+
+MCP_URL = "https://1.1.1.1/mcp"  # literal IPs: check_url needs no DNS
+ISSUER = "https://8.8.8.8"
+REDIRECT = "http://test/oauth/callback"
+
+
+class FakeProvider:
+    """An MCP server at MCP_URL protected by an authorization server at ISSUER."""
+
+    def __init__(self):
+        self.issuer = ISSUER  # what the metadata claims
+        self.auth_server = ISSUER  # what the protected resource metadata points at
+        self.registration = True
+        self.auth_methods: list[str] | None = ["client_secret_post"]
+        self.registrations = 0
+        self.token_requests: list[tuple[dict[str, str], httpx.Headers]] = []
+        self.challenges: dict[str, str] = {}  # code -> code_challenge
+        self.refresh_tokens = {"rt-1"}
+        self.refresh_fails = False
+        self.issued = 0
+
+    def approve(self, authorization_url: str) -> tuple[str, str]:
+        """The user approves in the browser: returns (state, code) for the callback."""
+        q = parse_qs(urlsplit(authorization_url).query)
+        code = f"code-{len(self.challenges)}"
+        self.challenges[code] = q["code_challenge"][0]
+        return q["state"][0], code
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == MCP_URL and request.method == "POST":
+            if request.headers.get("authorization", "").startswith("Bearer at-"):
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": 0, "result": {}})
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": 'Bearer resource_metadata="https://1.1.1.1/.well-known/'
+                    'oauth-protected-resource/mcp", scope="repo read"'
+                },
+            )
+        if url == "https://1.1.1.1/.well-known/oauth-protected-resource/mcp":
+            return httpx.Response(
+                200, json={"resource": MCP_URL, "authorization_servers": [self.auth_server]}
+            )
+        base = self.auth_server
+        if url == f"{base}/.well-known/oauth-authorization-server":
+            meta = {
+                "issuer": self.issuer,
+                "authorization_endpoint": f"{base}/authorize",
+                "token_endpoint": f"{base}/token",
+                "code_challenge_methods_supported": ["S256"],
+                "response_types_supported": ["code"],
+            }
+            if self.auth_methods is not None:
+                meta["token_endpoint_auth_methods_supported"] = self.auth_methods
+            if self.registration:
+                meta["registration_endpoint"] = f"{base}/register"
+            return httpx.Response(200, json=meta)
+        if url == f"{base}/register":
+            self.registrations += 1
+            body = json.loads(request.content)
+            assert body["redirect_uris"] == [REDIRECT]
+            assert body["grant_types"] == ["authorization_code", "refresh_token"]
+            return httpx.Response(
+                201,
+                json={
+                    **body,
+                    "client_id": f"cid-{self.registrations}",
+                    "client_secret": "csec",
+                    "token_endpoint_auth_method": "client_secret_post",
+                },
+            )
+        if url == f"{base}/token":
+            form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            self.token_requests.append((form, request.headers))
+            return self._token(form)
+        return httpx.Response(404)
+
+    def _token(self, form: dict[str, str]) -> httpx.Response:
+        assert form["resource"] == MCP_URL
+        if form["grant_type"] == "authorization_code":
+            challenge = self.challenges.pop(form["code"], None)
+            digest = hashlib.sha256(form["code_verifier"].encode()).digest()
+            if challenge != base64.urlsafe_b64encode(digest).decode().rstrip("="):
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            assert form["redirect_uri"] == REDIRECT
+            return self._issue("rt-1")
+        if form["grant_type"] == "refresh_token":
+            if self.refresh_fails or form["refresh_token"] not in self.refresh_tokens:
+                return httpx.Response(
+                    400, json={"error": "invalid_grant", "error_description": "revoked"}
+                )
+            self.refresh_tokens.discard(form["refresh_token"])  # rotation
+            new = f"rt-{self.issued + 1}"
+            self.refresh_tokens.add(new)
+            return self._issue(new)
+        return httpx.Response(400, json={"error": "unsupported_grant_type"})
+
+    def _issue(self, refresh: str) -> httpx.Response:
+        self.issued += 1
+        return httpx.Response(
+            200,
+            json={
+                "access_token": f"at-{self.issued}",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": refresh,
+            },
+        )
+
+
+@pytest.fixture
+def provider():
+    return FakeProvider()
+
+
+def make_oauth(provider, **cfg) -> McpOAuth:
+    return McpOAuth(
+        McpOAuthConfig(**cfg),
+        SessionLocal,
+        redirect_uri=REDIRECT,
+        check_url=lambda url: check_url(url, allow_private=False),
+        http=lambda: httpx.AsyncClient(transport=httpx.MockTransport(provider.handle)),
+    )
+
+
+@pytest.fixture
+async def owner():
+    async with SessionLocal() as db:
+        u = User(username=f"test-{uuid.uuid4().hex[:8]}")
+        db.add(u)
+        await db.commit()
+    yield u
+    async with SessionLocal() as db:
+        await db.execute(delete(User).where(User.id == u.id))  # cascades the OAuth rows
+        await db.commit()
+
+
+async def connect(oauth, provider, user_id, server="gh", **kw):
+    url = await oauth.start(user_id, server, MCP_URL, **kw)
+    return url, await oauth.finish(*provider.approve(url))
+
+
+async def test_full_flow_discovers_registers_and_exchanges_with_pkce(provider, owner):
+    oauth = make_oauth(provider)
+    url = await oauth.start(owner.id, "gh", MCP_URL)
+
+    parts = urlsplit(url)
+    q = {k: v[0] for k, v in parse_qs(parts.query).items()}
+    assert f"{parts.scheme}://{parts.netloc}{parts.path}" == f"{ISSUER}/authorize"
+    assert q["response_type"] == "code"
+    assert q["client_id"] == "cid-1"
+    assert q["redirect_uri"] == REDIRECT
+    assert q["code_challenge_method"] == "S256"
+    assert q["resource"] == MCP_URL
+    assert q["scope"] == "repo read"  # from WWW-Authenticate
+    assert len(q["state"]) >= 32
+
+    done = await oauth.finish(*provider.approve(url))
+    assert (done.user_id, done.server) == (owner.id, "gh")
+    form, _ = provider.token_requests[-1]
+    assert form["client_id"] == "cid-1" and form["client_secret"] == "csec"
+    assert await oauth.access_token(owner.id, "gh", MCP_URL) == "at-1"
+
+    async with SessionLocal() as db:
+        row = await db.scalar(select(McpOAuthToken).where(McpOAuthToken.user_id == owner.id))
+    assert b"at-1" not in row.token_ciphertext and b"csec" not in row.client_ciphertext
+    assert row.issuer.rstrip("/") == ISSUER and row.resource == MCP_URL
+    assert await oauth.connected(owner.id) == {"gh": MCP_URL}
+
+
+async def test_state_is_single_use_and_expires(provider, owner):
+    oauth = make_oauth(provider)
+    url = await oauth.start(owner.id, "gh", MCP_URL)
+    state, code = provider.approve(url)
+    await oauth.finish(state, code)
+    with pytest.raises(OAuthError) as err:
+        await oauth.finish(state, code)
+    assert err.value.code == "invalid_state"
+
+    url = await oauth.start(owner.id, "gh", MCP_URL)
+    async with SessionLocal() as db:
+        await db.execute(
+            update(McpOAuthPending)
+            .where(McpOAuthPending.user_id == owner.id)
+            .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+        )
+        await db.commit()
+    with pytest.raises(OAuthError) as err:
+        await oauth.finish(*provider.approve(url))
+    assert err.value.code == "invalid_state"
+
+
+async def test_wrong_verifier_is_refused(provider, owner):
+    oauth = make_oauth(provider)
+    url = await oauth.start(owner.id, "gh", MCP_URL)
+    state, code = provider.approve(url)
+    provider.challenges[code] = "not-the-challenge"
+    with pytest.raises(OAuthError) as err:
+        await oauth.finish(state, code)
+    assert err.value.code == "token_rejected"
+    assert await oauth.access_token(owner.id, "gh", MCP_URL) is None
+
+
+async def _expire_soon(user_id):
+    async with SessionLocal() as db:
+        await db.execute(
+            update(McpOAuthToken)
+            .where(McpOAuthToken.user_id == user_id)
+            .values(expires_at=datetime.now(UTC) + timedelta(seconds=10))
+        )
+        await db.commit()
+
+
+async def test_refresh_near_expiry_keeps_rotated_refresh_tokens(provider, owner):
+    oauth = make_oauth(provider)
+    await connect(oauth, provider, owner.id)
+
+    await _expire_soon(owner.id)
+    assert await oauth.access_token(owner.id, "gh", MCP_URL) == "at-2"
+    assert provider.token_requests[-1][0]["refresh_token"] == "rt-1"
+    assert await oauth.access_token(owner.id, "gh", MCP_URL) == "at-2"  # fresh: no request
+    assert len(provider.token_requests) == 2
+
+    await _expire_soon(owner.id)
+    assert await oauth.access_token(owner.id, "gh", MCP_URL) == "at-3"
+    assert provider.token_requests[-1][0]["refresh_token"] == "rt-2"  # the rotated one
+
+    # Asking for more validity than is left refreshes too (the tool cache does this).
+    assert await oauth.access_token(owner.id, "gh", MCP_URL, min_valid=7200) == "at-4"
+
+
+async def test_rejected_refresh_drops_the_token_but_keeps_the_client(provider, owner):
+    oauth = make_oauth(provider)
+    await connect(oauth, provider, owner.id)
+    await _expire_soon(owner.id)
+    provider.refresh_fails = True
+    with pytest.raises(OAuthError) as err:
+        await oauth.access_token(owner.id, "gh", MCP_URL)
+    assert err.value.code == "token_rejected" and "revoked" in str(err.value)
+    assert await oauth.access_token(owner.id, "gh", MCP_URL) is None
+    assert await oauth.connected(owner.id) == {}
+
+    await connect(oauth, provider, owner.id)  # reconnecting reuses the registration
+    assert provider.registrations == 1
+
+
+async def test_token_is_only_for_the_url_it_was_issued_for(provider, owner):
+    oauth = make_oauth(provider)
+    await connect(oauth, provider, owner.id)
+    assert await oauth.access_token(owner.id, "gh", "https://1.0.0.1/mcp") is None
+
+
+async def test_no_registration_endpoint_needs_a_preset_client(provider, owner):
+    provider.registration = False
+    oauth = make_oauth(provider)
+    with pytest.raises(OAuthError) as err:
+        await oauth.start(owner.id, "gh", MCP_URL)
+    assert err.value.code == "no_registration"
+
+    provider.auth_methods = None  # the default is then client_secret_basic
+    preset = PresetClient("admin-app", "admin-secret", scopes=("repo",))
+    url, _ = await connect(oauth, provider, owner.id, preset=preset)
+    q = parse_qs(urlsplit(url).query)
+    assert q["client_id"] == ["admin-app"] and q["scope"] == ["repo"]
+    form, headers = provider.token_requests[-1]
+    assert "client_secret" not in form
+    user, secret = base64.b64decode(headers["authorization"].split()[1]).decode().split(":")
+    assert (unquote(user), unquote(secret)) == ("admin-app", "admin-secret")
+
+
+async def test_issuer_mismatch_is_refused(provider, owner):
+    provider.issuer = "https://9.9.9.9"
+    with pytest.raises(OAuthError) as err:
+        await make_oauth(provider).start(owner.id, "gh", MCP_URL)
+    assert err.value.code == "discovery_failed" and "issuer" in str(err.value)
+
+
+async def test_user_added_servers_cannot_point_discovery_at_private_addresses(provider, owner):
+    provider.auth_server = provider.issuer = "http://10.0.0.5"
+    oauth = make_oauth(provider)
+    with pytest.raises(OAuthError) as err:
+        await oauth.start(owner.id, "mine", MCP_URL, check=True)
+    assert err.value.code == "unsafe_url" and "10.0.0.5" in str(err.value)
+    # An admin's catalog server is trusted with its own metadata.
+    assert (await oauth.start(owner.id, "gh", MCP_URL)).startswith("http://10.0.0.5/authorize")
+
+
+def oauth_cfg(**extra) -> HarnessConfig:
+    return HarnessConfig.model_validate(
+        {
+            "models": {"default": "fake/model"},
+            "mcp_servers": {
+                "gh": {"transport": "streamable_http", "url": MCP_URL, "auth": "oauth"},
+                "preset": {
+                    "transport": "streamable_http",
+                    "url": MCP_URL,
+                    "auth": "oauth",
+                    "oauth": {"client_id": "app", "client_secret": "s", "scopes": ["a", "b"]},
+                },
+            },
+            **extra,
+        }
+    )
+
+
+def test_catalog_oauth_entries_are_per_user_and_keep_oauth_out_of_the_connection():
+    catalog = parse_catalog(oauth_cfg().mcp_servers)
+    assert catalog["gh"].per_user and catalog["gh"].uses_oauth
+    assert catalog["gh"].oauth_client is None
+    assert catalog["preset"].oauth_client == PresetClient("app", "s", ("a", "b"))
+    assert "oauth" not in catalog["preset"].connection
+    assert "auth" not in catalog["preset"].connection
+    with pytest.raises(ValueError):
+        parse_catalog({"x": {"transport": "stdio", "command": "x", "auth": "oauth"}})
+
+
+async def test_runs_send_the_bearer_token_once_connected(provider, owner, loads):  # noqa: F811
+    cfg = oauth_cfg()
+    oauth = make_oauth(provider)
+    mcp = McpTools(ToolRegistry(), cfg, SessionLocal, oauth=oauth)
+    assert await mcp.connections_for(owner.id, own_servers=False) == []
+    assert "not connected" in mcp.last_error(owner.id, "gh")
+
+    await connect(oauth, provider, owner.id)
+    mcp.forget(owner.id, "gh")
+    ((name, conn, user_added),) = await mcp.connections_for(owner.id, own_servers=False)
+    assert (name, user_added, conn["headers"]) == ("gh", False, {"Authorization": "Bearer at-1"})
+    assert mcp.last_error(owner.id, "gh") is None
+
+    # A token close to running out is refreshed before the tool cache would outlive it.
+    await _expire_soon(owner.id)
+    ((_, conn, _),) = await mcp.connections_for(owner.id, own_servers=False)
+    assert conn["headers"]["Authorization"] == "Bearer at-2"
+
+
+@pytest.fixture
+async def client(provider, owner, loads):  # noqa: F811
+    cfg = oauth_cfg()
+    registry = ToolRegistry()
+    mcp = McpTools(registry, cfg, SessionLocal, oauth=make_oauth(provider))
+    app.state.harness = Harness(
+        runtime=None,  # type: ignore[arg-type]
+        registry=registry,
+        gate=PolicyGate(cfg, SessionLocal),
+        mcp=mcp,
+    )
+    app.dependency_overrides[current_identity] = lambda: Identity(
+        user_id=owner.id, username=owner.username, is_admin=False
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+    app.dependency_overrides.clear()
+    del app.state.harness
+
+
+async def test_api_connects_a_catalog_server_through_the_callback(client, provider, owner):
+    r = await client.get("/mcp/catalog")
+    gh = next(e for e in r.json() if e["key"] == "gh")
+    assert gh["oauth"] is True and gh["connected"] is False
+
+    r = await client.post("/mcp/catalog/gh/oauth")
+    assert r.status_code == 200, r.text
+    state, code = provider.approve(r.json()["authorization_url"])
+
+    r = await client.get("/oauth/callback", params={"state": state, "code": code})
+    assert r.status_code == 200 and "gh is connected" in r.text
+    gh = next(e for e in (await client.get("/mcp/catalog")).json() if e["key"] == "gh")
+    assert gh["connected"] is True
+
+    r = await client.get("/oauth/callback", params={"state": state, "code": code})
+    assert r.status_code == 400 and "expired" in r.text  # state used up
+
+    assert (await client.delete("/mcp/catalog/gh/credentials")).status_code == 204
+    async with SessionLocal() as db:
+        n = await db.scalar(
+            select(func.count()).select_from(McpOAuthToken).where(McpOAuthToken.user_id == owner.id)
+        )
+    assert n == 0
+
+
+async def test_api_callback_reports_refusal_and_escapes_it(client, provider, owner):
+    r = await client.post("/mcp/catalog/gh/oauth")
+    state, _ = provider.approve(r.json()["authorization_url"])
+    r = await client.get(
+        "/oauth/callback",
+        params={"state": state, "error": "access_denied", "error_description": "<b>no</b>"},
+    )
+    assert r.status_code == 400
+    assert "&lt;b&gt;no&lt;/b&gt;" in r.text and "<b>no</b>" not in r.text
+    async with SessionLocal() as db:
+        left = await db.scalar(
+            select(func.count())
+            .select_from(McpOAuthPending)
+            .where(McpOAuthPending.user_id == owner.id)
+        )
+    assert left == 0
+
+
+async def test_api_callback_can_redirect_to_the_app(client, provider):
+    app.state.harness.mcp.cfg.mcp_oauth.return_url = "https://app.example/settings"
+    try:
+        r = await client.post("/mcp/catalog/gh/oauth")
+        state, code = provider.approve(r.json()["authorization_url"])
+        r = await client.get("/oauth/callback", params={"state": state, "code": code})
+    finally:
+        app.state.harness.mcp.cfg.mcp_oauth.return_url = None
+    assert r.status_code == 303
+    assert r.headers["location"] == "https://app.example/settings?server=gh&status=connected"
+
+
+async def test_api_errors_carry_a_code(client, provider):
+    provider.registration = False
+    r = await client.post("/mcp/catalog/gh/oauth")
+    assert r.status_code == 422
+    assert r.json()["code"] == "no_registration"
+    assert (await client.post("/mcp/catalog/nope/oauth")).status_code == 404
+
+
+async def test_api_own_server_with_oauth(client, provider, owner):
+    r = await client.post("/mcp/servers", json={"name": "mine", "url": MCP_URL, "auth": "oauth"})
+    assert r.status_code == 201, r.text
+    assert r.json()["tools"] == [] and r.json()["authorization_url"]
+    (server,) = (await client.get("/mcp/servers")).json()
+    assert server["auth"] == "oauth" and server["oauth_connected"] is False
+
+    state, code = provider.approve(r.json()["authorization_url"])
+    assert (await client.get("/oauth/callback", params={"state": state, "code": code})).is_success
+    (server,) = (await client.get("/mcp/servers")).json()
+    assert server["oauth_connected"] is True
+
+    r = await client.post("/mcp/servers/mine/oauth")  # reconnect
+    assert r.status_code == 200 and r.json()["authorization_url"]
+
+    # A new URL must never get the old token.
+    r = await client.patch("/mcp/servers/mine", json={"url": "https://1.0.0.1/mcp"})
+    assert r.status_code == 200 and r.json()["oauth_connected"] is False
+
+    assert (await client.delete("/mcp/servers/mine")).status_code == 204
+    async with SessionLocal() as db:
+        n = await db.scalar(
+            select(func.count()).select_from(McpOAuthToken).where(McpOAuthToken.user_id == owner.id)
+        )
+    assert n == 0

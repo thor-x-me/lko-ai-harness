@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import html
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
+from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
@@ -46,6 +54,7 @@ from harness.storage import (
 )
 from harness.tools import RegisteredTool
 from harness.tools.mcp import custom_connection, fill_credentials
+from harness.tools.oauth import OAuthError
 
 
 @asynccontextmanager
@@ -103,6 +112,13 @@ async def nothing_pending(_: Request, exc: NothingPending) -> JSONResponse:
     return JSONResponse(
         {"detail": "this session is not waiting for an approval"},
         status_code=status.HTTP_409_CONFLICT,
+    )
+
+
+@app.exception_handler(OAuthError)
+async def oauth_error(_: Request, exc: OAuthError) -> JSONResponse:
+    return JSONResponse(
+        {"detail": str(exc), "code": exc.code}, status_code=status.HTTP_422_UNPROCESSABLE_CONTENT
     )
 
 
@@ -538,13 +554,16 @@ async def mcp_catalog(
     names = {n for e in h.mcp.catalog.values() for n in e.credentials}
     async with SessionLocal() as db:
         have = await h.mcp.resolve_credentials(db, who.user_id, names)
+    tokens = await h.mcp.oauth.connected(who.user_id)
     return [
         s.McpCatalogOut(
             key=e.key,
             title=e.title,
             description=e.description,
             credentials=list(e.credentials),
-            connected=all(n in have for n in e.credentials),
+            connected=all(n in have for n in e.credentials)
+            and (not e.uses_oauth or tokens.get(e.key) == e.connection.get("url")),
+            oauth=e.uses_oauth,
             uses_shared_credentials=any(
                 have.get(n, ("", "own"))[1] != "own" for n in e.credentials
             ),
@@ -564,10 +583,8 @@ async def connect_catalog_server(
     entry = h.mcp.catalog.get(key)
     if entry is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such catalog server")
-    if not entry.per_user:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, f"{key} is shared and needs no credentials"
-        )
+    if not entry.credentials:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{key} takes no credentials")
     if unknown := set(body.values) - set(entry.credentials):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, f"{key} does not use {sorted(unknown)}"
@@ -576,7 +593,17 @@ async def connect_catalog_server(
         creds = {**await h.mcp.credentials(db, who.user_id, entry.credentials), **body.values}
     if missing := [n for n in entry.credentials if n not in creds]:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"missing {missing}")
-    tools = await _probe(h, key, fill_credentials(entry.connection, creds), user_added=False)
+    connection = fill_credentials(entry.connection, creds)
+    if entry.uses_oauth:
+        authorized = await h.mcp.authorize(who.user_id, key, connection, False)
+        if authorized is None:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                f"{key} also needs OAuth access; connect with POST /mcp/catalog/{key}/oauth "
+                "first, then add these credentials",
+            )
+        connection = authorized
+    tools = await _probe(h, key, connection, user_added=False)
     async with SessionLocal() as db:
         for name, value in body.values.items():
             await _upsert_credential(db, who.user_id, name, value)
@@ -589,8 +616,8 @@ async def connect_catalog_server(
 async def disconnect_catalog_server(
     key: str, who: Identity = Depends(current_identity), h: Harness = Depends(harness)
 ) -> None:
-    """Remove your credentials for this server. Credentials are by name, so another
-    catalog server that uses the same name loses them too."""
+    """Disconnect: remove your credentials and OAuth tokens for this server. Credentials
+    are by name, so another catalog server that uses the same name loses them too."""
     entry = h.mcp.catalog.get(key)
     if entry is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such catalog server")
@@ -600,8 +627,72 @@ async def disconnect_catalog_server(
                 Credential.user_id == who.user_id, Credential.name.in_(entry.credentials)
             )
         )
+        await h.mcp.oauth.disconnect(db, who.user_id, key)
         await db.commit()
     h.mcp.forget(who.user_id, key)
+
+
+@app.post("/mcp/catalog/{key}/oauth", response_model=s.McpOAuthStartOut)
+async def oauth_catalog_server(
+    key: str, who: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> s.McpOAuthStartOut:
+    """Start connecting a catalog server that uses OAuth. Open the returned URL in a
+    browser and approve; the provider then sends you to GET /oauth/callback."""
+    entry = h.mcp.catalog.get(key)
+    if entry is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such catalog server")
+    if not entry.uses_oauth:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{key} does not use OAuth")
+    url = await h.mcp.oauth.start(
+        who.user_id, key, entry.connection["url"], preset=entry.oauth_client
+    )
+    return s.McpOAuthStartOut(server=key, authorization_url=url)
+
+
+@app.get("/oauth/callback", include_in_schema=False)
+async def oauth_callback(
+    state: str = "",
+    code: str = "",
+    error: str = "",
+    error_description: str = "",
+    h: Harness = Depends(harness),
+) -> Response:
+    """Where providers send the browser after the user approves (or refuses). Needs no
+    login: the one-time `state` says whose authorization this is."""
+    server = ""
+    try:
+        if not state:
+            raise OAuthError("invalid_state", "the provider sent no state")
+        if error:
+            pending, _ = await h.mcp.oauth.take_pending(state)
+            server = pending.server
+            raise OAuthError(
+                "access_denied" if error == "access_denied" else "provider_error",
+                f"{error}: {error_description}"[:300] if error_description else error[:300],
+            )
+        if not code:
+            raise OAuthError("invalid_request", "the provider sent no code")
+        done = await h.mcp.oauth.finish(state, code)
+        server = done.server
+        h.mcp.forget(done.user_id, done.server)
+    except OAuthError as exc:
+        return _oauth_result(h, server, ok=False, message=str(exc))
+    return _oauth_result(h, server, ok=True, message=f"{server} is connected.")
+
+
+def _oauth_result(h: Harness, server: str, *, ok: bool, message: str) -> Response:
+    if return_url := h.mcp.cfg.mcp_oauth.return_url:
+        query = {"server": server, "status": "connected" if ok else "error"}
+        if not ok:
+            query["message"] = message
+        sep = "&" if "?" in return_url else "?"
+        return RedirectResponse(f"{return_url}{sep}{urlencode(query)}", status_code=303)
+    title = "Connected" if ok else "Could not connect"
+    body = (
+        f"<!doctype html><meta charset=utf-8><title>{title}</title>"
+        f"<h1>{title}</h1><p>{html.escape(message)}</p><p>You can close this window.</p>"
+    )
+    return HTMLResponse(body, status_code=200 if ok else 400)
 
 
 def _may_add_servers(
@@ -618,13 +709,16 @@ def _may_add_servers(
     return h
 
 
-def _server_out(h: Harness, row: UserMcpServer) -> s.UserMcpServerOut:
+def _server_out(h: Harness, row: UserMcpServer, tokens: dict[str, str]) -> s.UserMcpServerOut:
+    """tokens: McpOAuth.connected for the row's owner."""
     headers = custom_connection(row).get("headers") or {}
     return s.UserMcpServerOut(
         name=row.name,
         transport=row.transport,
         url=row.url,
         header_names=sorted(headers),
+        auth=row.auth,
+        oauth_connected=tokens.get(row.name) == row.url if row.auth == "oauth" else None,
         enabled=row.enabled,
         last_error=h.mcp.last_error(row.user_id, row.name),
     )
@@ -649,13 +743,14 @@ def _encrypt_headers(headers: dict[str, str] | None) -> bytes | None:
 async def list_mcp_servers(
     who: Identity = Depends(current_identity), h: Harness = Depends(harness)
 ) -> list[s.UserMcpServerOut]:
+    tokens = await h.mcp.oauth.connected(who.user_id)
     async with SessionLocal() as db:
         rows = await db.scalars(
             select(UserMcpServer)
             .where(UserMcpServer.user_id == who.user_id)
             .order_by(UserMcpServer.name)
         )
-        return [_server_out(h, r) for r in rows]
+        return [_server_out(h, r, tokens) for r in rows]
 
 
 @app.post("/mcp/servers", response_model=s.McpToolsOut, status_code=201)
@@ -664,7 +759,9 @@ async def add_mcp_server(
     who: Identity = Depends(current_identity),
     h: Harness = Depends(_may_add_servers),
 ) -> s.McpToolsOut:
-    """Add an MCP server for yourself. It is connected and its tools listed before saving."""
+    """Add an MCP server for yourself. With headers, it is connected and its tools listed
+    before saving. With OAuth, it is saved first and the response has the URL where you
+    approve access; its tools show up on the first run after that."""
     rules = h.mcp.cfg.custom_mcp_servers
     if h.mcp.reserved(body.name):
         raise HTTPException(status.HTTP_409_CONFLICT, f"{body.name} is a reserved server name")
@@ -684,7 +781,14 @@ async def add_mcp_server(
     connection: dict[str, Any] = {"transport": body.transport, "url": body.url}
     if body.headers:
         connection["headers"] = body.headers
-    tools = await _probe(h, body.name, connection, user_added=True)
+    tools: list[RegisteredTool] = []
+    if body.auth == "oauth":
+        try:
+            await h.mcp.check_user_url(body.url)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    else:
+        tools = await _probe(h, body.name, connection, user_added=True)
 
     async with SessionLocal() as db:
         db.add(
@@ -694,6 +798,7 @@ async def add_mcp_server(
                 transport=body.transport,
                 url=body.url,
                 headers_ciphertext=_encrypt_headers(body.headers),
+                auth=body.auth,
             )
         )
         try:
@@ -703,7 +808,27 @@ async def add_mcp_server(
                 status.HTTP_409_CONFLICT, f"you already have a server named {body.name}"
             ) from exc
     h.mcp.forget(who.user_id, body.name)
-    return _tools_out(body.name, tools)
+    out = _tools_out(body.name, tools)
+    if body.auth == "oauth":
+        # Saved already, so a failure here leaves a server to retry with
+        # POST /mcp/servers/{name}/oauth; the error says what went wrong.
+        out.authorization_url = await h.mcp.oauth.start(
+            who.user_id, body.name, body.url, check=True
+        )
+    return out
+
+
+@app.post("/mcp/servers/{name}/oauth", response_model=s.McpOAuthStartOut)
+async def oauth_mcp_server(
+    name: str, who: Identity = Depends(current_identity), h: Harness = Depends(_may_add_servers)
+) -> s.McpOAuthStartOut:
+    """(Re)connect one of your servers that uses OAuth: returns the URL to approve at."""
+    async with SessionLocal() as db:
+        row = await _own_server(db, who, name)
+    if row.auth != "oauth":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{name} does not use OAuth")
+    url = await h.mcp.oauth.start(who.user_id, name, row.url, check=True)
+    return s.McpOAuthStartOut(server=name, authorization_url=url)
 
 
 @app.patch("/mcp/servers/{name}", response_model=s.UserMcpServerOut)
@@ -717,23 +842,37 @@ async def update_mcp_server(
         row = await _own_server(db, who, name)
         connection = custom_connection(row)
         was_enabled = row.enabled
+        uses_oauth = row.auth == "oauth"
     if body.url is not None:
         connection["url"] = body.url
     if body.headers is not None:
         connection["headers"] = body.headers
     enabled = was_enabled if body.enabled is None else body.enabled
     changed = body.url is not None or body.headers is not None or (enabled and not was_enabled)
-    if enabled and changed:
-        await _probe(h, name, connection, user_added=True)
+    if uses_oauth and body.url is not None:
+        # The token is for the old URL: never send it elsewhere. Connect again after.
+        try:
+            await h.mcp.check_user_url(body.url)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    elif enabled and changed:
+        if uses_oauth:
+            authorized = await h.mcp.authorize(who.user_id, name, connection, True)
+            if authorized is not None:
+                await _probe(h, name, authorized, user_added=True)
+        else:
+            await _probe(h, name, connection, user_added=True)
 
     async with SessionLocal() as db:
         row = await _own_server(db, who, name)
+        if uses_oauth and body.url is not None and body.url != row.url:
+            await h.mcp.oauth.disconnect(db, who.user_id, name)
         row.url = connection["url"]
         row.headers_ciphertext = _encrypt_headers(connection.get("headers"))
         row.enabled = enabled
         await db.commit()
     h.mcp.forget(who.user_id, name)
-    return _server_out(h, row)
+    return _server_out(h, row, await h.mcp.oauth.connected(who.user_id))
 
 
 @app.delete("/mcp/servers/{name}", status_code=204)
@@ -742,6 +881,7 @@ async def delete_mcp_server(
 ) -> None:
     async with SessionLocal() as db:
         await db.delete(await _own_server(db, who, name))
+        await h.mcp.oauth.disconnect(db, who.user_id, name)
         await db.commit()
     h.mcp.forget(who.user_id, name)
 

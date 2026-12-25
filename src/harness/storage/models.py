@@ -121,6 +121,8 @@ class UserMcpServer(Base):
     transport: Mapped[str] = mapped_column(String(32))
     url: Mapped[str] = mapped_column(Text)
     headers_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
+    # "headers": static headers above. "oauth": an OAuth token (McpOAuthToken) is sent.
+    auth: Mapped[str] = mapped_column(String(16), server_default="headers")
     enabled: Mapped[bool] = mapped_column(server_default=text("true"))
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = mapped_column(
@@ -145,6 +147,48 @@ class UserSkill(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class McpOAuthToken(Base):
+    """A user's OAuth authorization with one MCP server (tools/oauth.py): the client
+    registration, the endpoints found by discovery, and the tokens. Secrets are stored
+    Fernet-encrypted as JSON. `server` is a catalog key or the user's own server name."""
+
+    __tablename__ = "mcp_oauth_tokens"
+    __table_args__ = (UniqueConstraint("user_id", "server"),)
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    server: Mapped[str] = mapped_column(String(40))
+    server_url: Mapped[str] = mapped_column(Text)
+    issuer: Mapped[str] = mapped_column(Text)
+    token_endpoint: Mapped[str] = mapped_column(Text)
+    resource: Mapped[str | None] = mapped_column(Text)
+    scope: Mapped[str | None] = mapped_column(Text)
+    client_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)  # client_id, secret, method
+    token_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)  # access, refresh
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class McpOAuthPending(Base):
+    """An authorization a user started and hasn't finished. Found by the SHA-256 of the
+    OAuth `state` it sent; used once, and only until it expires."""
+
+    __tablename__ = "mcp_oauth_pending"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    server: Mapped[str] = mapped_column(String(40))
+    # Everything discovery found plus the PKCE verifier; the token row is written from
+    # it only once the user approves, so an abandoned attempt changes nothing.
+    flow_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _created()
 
 
 class Grant(Base):

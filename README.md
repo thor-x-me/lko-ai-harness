@@ -53,7 +53,8 @@ Run the tests with `uv run pytest` (needs the database running).
   `base_url` covers Qwen, vLLM, Ollama and the like). Pick it with `models.default: <provider>/<model>`.
 - **MCP server (catalog):** add an entry under `mcp_servers` (langchain-mcp-adapters connection
   format, plus optional `title`/`description`). Put `${cred:NAME}` where a user's own secret goes
-  and each user connects it themselves; without it, the server is shared by everyone.
+  and each user connects it themselves; without it, the server is shared by everyone. Add
+  `auth: oauth` for a server that signs users in with OAuth.
 - **Local tool:** write a function decorated with `@local_tool` in `src/harness/tools/local.py`.
 - **Schema change:** edit `storage/models.py`, then
   `uv run alembic revision --autogenerate -m "..."` and `uv run alembic upgrade head`.
@@ -112,8 +113,25 @@ Run the tests with `uv run pytest` (needs the database running).
     With `multi_user` off it then falls back to the environment variable of that name. With
     `multi_user` on the environment is ignored (the server logs which variables), so one
     operator token in `.env` can't make every user act as that account.
+  - OAuth servers (`auth: oauth` in the catalog, `"oauth": true` in the listing):
+    `POST /mcp/catalog/{key}/oauth` returns an `authorization_url`. Open it in a browser and
+    approve; the provider sends you back to `GET /oauth/callback`, which stores your tokens
+    encrypted and says whether it worked (or redirects to `mcp_oauth.return_url` with
+    `?server=&status=connected|error&message=`). After that each run sends your token, refreshed
+    when it's close to expiry. Discovery follows the MCP authorization spec (protected
+    resource metadata, then the authorization server's metadata with its issuer checked).
+    The harness registers itself as a client (dynamic client registration) unless the entry
+    names one: `oauth: {client_id, client_secret, scopes}`. Set `PUBLIC_BASE_URL` to the
+    address browsers reach this server at, since the callback URL is built from it.
+    `DELETE /mcp/catalog/{key}/credentials` disconnects. A token is only sent to the URL it
+    was issued for. A server with no usable token is left out of runs, and its error says to
+    connect.
   - `POST /mcp/servers {"name", "url", "transport", "headers"}` adds your own remote server. It
-    is tested first, and its headers are stored encrypted. Only you see its tools.
+    is tested first, and its headers are stored encrypted. Only you see its tools. With
+    `"auth": "oauth"` it is saved without testing and the response has an
+    `authorization_url`. Reconnect with `POST /mcp/servers/{name}/oauth`. Changing its URL
+    drops the token. For your own servers every URL discovery finds (metadata, registration
+    and token endpoints) must be public, like the server's own.
   - `GET`/`PATCH`/`DELETE /mcp/servers[/{name}]` manage your servers.
   - Rules for user-added servers live under `custom_mcp_servers`: no stdio, public URLs only by
     default, optional approval for every call, and a per-user limit.

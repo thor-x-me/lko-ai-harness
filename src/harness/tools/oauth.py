@@ -1,0 +1,607 @@
+"""OAuth for MCP servers, following the MCP authorization spec.
+
+Two steps, because the user approves in a browser:
+
+1. `start` (POST /mcp/catalog/{key}/oauth or /mcp/servers/{name}/oauth). Discovery:
+   an unauthenticated request to the server for its `WWW-Authenticate` header, the
+   protected resource metadata (RFC 9728), then the authorization server's metadata
+   (RFC 8414, issuer checked). The client is the one configured for a catalog entry,
+   else the user's earlier registration with that issuer, else a new one by dynamic
+   client registration (RFC 7591). Returns the authorization URL, with PKCE (S256), a
+   one-time `state` and the resource indicator (RFC 8707). The flow is kept in
+   `mcp_oauth_pending` under the state's SHA-256 until it expires.
+2. `finish` (GET /oauth/callback). Takes the pending row by its state (once only),
+   exchanges the code with the PKCE verifier, and stores the tokens encrypted in
+   `mcp_oauth_tokens`.
+
+`access_token` gives a run its bearer token, refreshing it first when it is close to
+expiry and keeping a rotated refresh token. A token is only ever sent to the server
+URL it was issued for: if the server's URL changes, the user connects again.
+
+For servers users add themselves (`check=True`) every URL this module fetches is
+checked with `check_url` first, since the server, not the admin, chose them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import secrets
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import quote, urlencode, urlsplit
+from uuid import UUID
+
+import httpx
+from mcp.client.auth.oauth2 import PKCEParameters
+from mcp.client.auth.utils import (
+    build_oauth_authorization_server_metadata_discovery_urls,
+    build_protected_resource_metadata_discovery_urls,
+    extract_resource_metadata_from_www_auth,
+    extract_scope_from_www_auth,
+    get_client_metadata_scopes,
+    handle_auth_metadata_response,
+    handle_protected_resource_response,
+    issuers_match,
+)
+from mcp.shared.auth import OAuthClientMetadata, OAuthMetadata, OAuthToken
+from mcp.shared.auth_utils import check_resource_allowed, resource_url_from_server_url
+from pydantic import AnyUrl, ValidationError
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from harness.config import McpOAuthConfig
+from harness.security import decrypt, encrypt, hash_token
+from harness.storage import McpOAuthPending, McpOAuthToken
+
+log = logging.getLogger(__name__)
+
+HTTP_TIMEOUT = 15.0
+# Refresh a token this long before it expires, so one that a run picked up stays valid
+# for the run (the caller can ask for more, e.g. to cover its tool cache).
+REFRESH_MARGIN = 60.0
+MCP_PROTOCOL_VERSION = "2025-06-18"
+
+
+class OAuthError(Exception):
+    """A step of the flow failed. `code` is short and stable; the message is for people."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class PresetClient:
+    """A client the admin registered with the provider (catalog `oauth:`)."""
+
+    client_id: str
+    client_secret: str | None = None
+    scopes: tuple[str, ...] = ()
+
+
+@dataclass
+class _Client:
+    client_id: str
+    client_secret: str | None
+    auth_method: str  # client_secret_basic | client_secret_post | none
+    secret_expires_at: int | None = None  # unix seconds; None or 0 = never
+
+    def expired(self) -> bool:
+        exp = self.secret_expires_at
+        return bool(exp) and exp <= datetime.now(UTC).timestamp() + 60  # type: ignore[operator]
+
+
+@dataclass
+class _Flow:
+    """What `start` found, kept encrypted in the pending row until the callback."""
+
+    server_url: str
+    issuer: str
+    token_endpoint: str
+    resource: str | None
+    scope: str | None
+    client: dict[str, Any]
+    verifier: str
+    check: bool
+
+
+@dataclass(frozen=True)
+class Connected:
+    user_id: UUID
+    server: str
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _pick_auth_method(supported: list[str] | None, has_secret: bool) -> str:
+    if not has_secret:
+        return "none"
+    if supported is None:  # RFC 8414: the default is client_secret_basic
+        return "client_secret_basic"
+    for method in ("client_secret_basic", "client_secret_post"):
+        if method in supported:
+            return method
+    return "client_secret_post"
+
+
+def _error_text(response: httpx.Response) -> str:
+    """The provider's OAuth error, if it sent one, else the status line."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get("error"):
+        detail = body.get("error_description")
+        return f"{body['error']}: {detail}"[:300] if detail else str(body["error"])[:300]
+    return f"HTTP {response.status_code}"
+
+
+class McpOAuth:
+    def __init__(
+        self,
+        cfg: McpOAuthConfig,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        *,
+        redirect_uri: str,
+        check_url: Callable[[str], Any],
+        http: Callable[[], httpx.AsyncClient] | None = None,
+    ):
+        """check_url: async callable that raises ValueError for a URL a user-added
+        server may not make us fetch (tools.mcp.check_url with the configured policy).
+        http: builds the HTTP client; tests pass one with a mock transport."""
+        self.cfg = cfg
+        self.sessionmaker = sessionmaker
+        self.redirect_uri = redirect_uri
+        self._check_url = check_url
+        self._http = http or (
+            lambda: httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=False)
+        )
+        self._locks: dict[tuple[UUID, str], asyncio.Lock] = {}
+
+    # --- step 1 -----------------------------------------------------------------
+
+    async def start(
+        self,
+        user_id: UUID,
+        server: str,
+        server_url: str,
+        *,
+        preset: PresetClient | None = None,
+        check: bool = False,
+    ) -> str:
+        """Discover, register if needed, and return the URL the user opens to approve."""
+        async with self._http() as http:
+            www_url, www_scope = await self._challenge(http, server_url, check)
+            prm = await self._resource_metadata(http, www_url, server_url, check)
+            resource = resource_url_from_server_url(server_url)
+            auth_server = None
+            if prm is not None:
+                if not check_resource_allowed(resource, str(prm.resource)):
+                    raise OAuthError(
+                        "discovery_failed",
+                        f"the server's metadata names another resource ({prm.resource})",
+                    )
+                resource = str(prm.resource)
+                if prm.authorization_servers:
+                    auth_server = str(prm.authorization_servers[0])
+            asm = await self._server_metadata(http, auth_server, server_url, check)
+            if asm.code_challenge_methods_supported is not None and (
+                "S256" not in asm.code_challenge_methods_supported
+            ):
+                raise OAuthError(
+                    "discovery_failed", "the authorization server does not support PKCE S256"
+                )
+            authorize = str(asm.authorization_endpoint)
+            if urlsplit(authorize).scheme not in ("https", "http"):
+                raise OAuthError("unsafe_url", "the authorization endpoint is not an http(s) URL")
+
+            if preset is not None:
+                scope = " ".join(preset.scopes) or None
+            else:
+                scope = get_client_metadata_scopes(www_scope, prm)
+            issuer = str(asm.issuer)
+            client = await self._client(http, user_id, server, asm, issuer, scope, preset, check)
+
+        pkce = PKCEParameters.generate()
+        state = secrets.token_urlsafe(32)
+        flow = _Flow(
+            server_url=server_url,
+            issuer=issuer,
+            token_endpoint=str(asm.token_endpoint),
+            resource=resource,
+            scope=scope,
+            client=asdict(client),
+            verifier=pkce.code_verifier,
+            check=check,
+        )
+        async with self.sessionmaker() as db:
+            await db.execute(delete(McpOAuthPending).where(McpOAuthPending.expires_at < _now()))
+            db.add(
+                McpOAuthPending(
+                    state_hash=hash_token(state),
+                    user_id=user_id,
+                    server=server,
+                    flow_ciphertext=encrypt(json.dumps(asdict(flow))),
+                    expires_at=_now() + timedelta(seconds=self.cfg.state_ttl_seconds),
+                )
+            )
+            await db.commit()
+
+        params = {
+            "response_type": "code",
+            "client_id": client.client_id,
+            "redirect_uri": self.redirect_uri,
+            "state": state,
+            "code_challenge": pkce.code_challenge,
+            "code_challenge_method": "S256",
+        }
+        if resource:
+            params["resource"] = resource
+        if scope:
+            params["scope"] = scope
+        return f"{authorize}{'&' if urlsplit(authorize).query else '?'}{urlencode(params)}"
+
+    async def _get(self, http: httpx.AsyncClient, url: str, check: bool) -> httpx.Response:
+        await self._safe(url, check)
+        return await http.send(
+            httpx.Request("GET", url, headers={"MCP-Protocol-Version": MCP_PROTOCOL_VERSION})
+        )
+
+    async def _safe(self, url: str, check: bool) -> None:
+        if check:
+            try:
+                await self._check_url(url)
+            except ValueError as exc:
+                raise OAuthError("unsafe_url", str(exc)) from exc
+
+    async def _challenge(
+        self, http: httpx.AsyncClient, server_url: str, check: bool
+    ) -> tuple[str | None, str | None]:
+        """Ask the server without a token; a 401 says where its metadata is and what
+        scope it wants. Any other answer leaves discovery to the well-known URLs."""
+        await self._safe(server_url, check)
+        body = {
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": self.cfg.client_name, "version": "1"},
+            },
+        }
+        try:
+            response = await http.post(
+                server_url,
+                json=body,
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+        except httpx.HTTPError as exc:
+            raise OAuthError("discovery_failed", f"cannot reach {server_url}: {exc}") from exc
+        if response.status_code != 401:
+            return None, None
+        url = extract_resource_metadata_from_www_auth(response)
+        if url:
+            await self._safe(url, check)
+        return url, extract_scope_from_www_auth(response)
+
+    async def _resource_metadata(self, http, www_url, server_url, check):
+        for url in build_protected_resource_metadata_discovery_urls(www_url, server_url):
+            try:
+                found = await handle_protected_resource_response(await self._get(http, url, check))
+            except httpx.HTTPError:
+                continue
+            if found is not None:
+                return found
+        return None
+
+    async def _server_metadata(
+        self, http: httpx.AsyncClient, auth_server: str | None, server_url: str, check: bool
+    ) -> OAuthMetadata:
+        expected = auth_server or _origin(server_url)
+        for url in build_oauth_authorization_server_metadata_discovery_urls(
+            auth_server, server_url
+        ):
+            try:
+                keep_going, asm = await handle_auth_metadata_response(
+                    await self._get(http, url, check)
+                )
+            except httpx.HTTPError:
+                continue
+            if asm is not None:
+                if not issuers_match(str(asm.issuer), expected):
+                    raise OAuthError(
+                        "discovery_failed",
+                        f"authorization server metadata names issuer {asm.issuer}, "
+                        f"expected {expected}",
+                    )
+                return asm
+            if not keep_going:
+                break
+        if auth_server is None:
+            # Servers from before protected resource metadata (MCP 2025-03-26): the
+            # endpoints sit at fixed paths on the server's own origin.
+            base = _origin(server_url)
+            return OAuthMetadata(
+                issuer=AnyUrl(base),
+                authorization_endpoint=AnyUrl(f"{base}/authorize"),
+                token_endpoint=AnyUrl(f"{base}/token"),
+                registration_endpoint=AnyUrl(f"{base}/register"),
+            )
+        raise OAuthError(
+            "discovery_failed", f"no authorization server metadata found for {auth_server}"
+        )
+
+    async def _client(
+        self,
+        http: httpx.AsyncClient,
+        user_id: UUID,
+        server: str,
+        asm: OAuthMetadata,
+        issuer: str,
+        scope: str | None,
+        preset: PresetClient | None,
+        check: bool,
+    ) -> _Client:
+        supported = asm.token_endpoint_auth_methods_supported
+        if preset is not None:
+            method = _pick_auth_method(supported, preset.client_secret is not None)
+            return _Client(preset.client_id, preset.client_secret, method)
+
+        async with self.sessionmaker() as db:
+            row = await db.scalar(
+                select(McpOAuthToken).where(
+                    McpOAuthToken.user_id == user_id, McpOAuthToken.server == server
+                )
+            )
+        if row is not None and issuers_match(row.issuer, issuer):
+            known = _Client(**json.loads(decrypt(row.client_ciphertext)))
+            if not known.expired():
+                return known
+
+        if asm.registration_endpoint is None:
+            raise OAuthError(
+                "no_registration",
+                "the authorization server does not support dynamic client registration; "
+                "an admin must register a client and set oauth.client_id for this server",
+            )
+        method = _pick_auth_method(supported, has_secret=True)
+        metadata = OAuthClientMetadata(
+            redirect_uris=[AnyUrl(self.redirect_uri)],
+            token_endpoint_auth_method=method,  # type: ignore[arg-type]
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"],
+            scope=scope,
+            client_name=self.cfg.client_name,
+        )
+        url = str(asm.registration_endpoint)
+        await self._safe(url, check)
+        try:
+            response = await http.post(
+                url, json=metadata.model_dump(by_alias=True, mode="json", exclude_none=True)
+            )
+        except httpx.HTTPError as exc:
+            raise OAuthError("registration_failed", f"cannot reach {url}: {exc}") from exc
+        if response.status_code not in (200, 201):
+            raise OAuthError(
+                "registration_failed", f"client registration failed: {_error_text(response)}"
+            )
+        try:
+            body = response.json()
+            client_id = body["client_id"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise OAuthError("registration_failed", "invalid client registration response") from exc
+        secret = body.get("client_secret")
+        return _Client(
+            client_id=str(client_id),
+            client_secret=secret,
+            auth_method=body.get("token_endpoint_auth_method") or (method if secret else "none"),
+            secret_expires_at=body.get("client_secret_expires_at"),
+        )
+
+    # --- step 2 -----------------------------------------------------------------
+
+    async def take_pending(self, state: str) -> tuple[McpOAuthPending, _Flow]:
+        """Remove and return the pending authorization for this state. Raises
+        OAuthError("invalid_state") if there is none, or it expired."""
+        async with self.sessionmaker() as db:
+            row = await db.scalar(
+                delete(McpOAuthPending)
+                .where(McpOAuthPending.state_hash == hash_token(state))
+                .returning(McpOAuthPending)
+            )
+            await db.commit()
+        if row is None or row.expires_at <= _now():
+            raise OAuthError(
+                "invalid_state", "this authorization link is unknown, used or expired; start again"
+            )
+        return row, _Flow(**json.loads(decrypt(row.flow_ciphertext)))
+
+    async def finish(self, state: str, code: str) -> Connected:
+        """Exchange the code from the callback for tokens and store them."""
+        pending, flow = await self.take_pending(state)
+        client = _Client(**flow.client)
+        data = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": self.redirect_uri,
+            "code_verifier": flow.verifier,
+        }
+        if flow.resource:
+            data["resource"] = flow.resource
+        token = await self._token_request(flow.token_endpoint, client, data, flow.check)
+        if token.refresh_token is None:
+            log.info("%s issued no refresh token; the user reconnects when it expires", flow.issuer)
+        values = {
+            "user_id": pending.user_id,
+            "server": pending.server,
+            "server_url": flow.server_url,
+            "issuer": flow.issuer,
+            "token_endpoint": flow.token_endpoint,
+            "resource": flow.resource,
+            "scope": token.scope or flow.scope,
+            "client_ciphertext": encrypt(json.dumps(asdict(client))),
+            "token_ciphertext": _seal(token, None),
+            "expires_at": _expiry(token),
+        }
+        stmt = insert(McpOAuthToken).values(**values)
+        stmt = stmt.on_conflict_do_update(
+            constraint="uq_mcp_oauth_tokens_user_id",
+            set_={k: stmt.excluded[k] for k in values if k not in ("user_id", "server")},
+        )
+        async with self.sessionmaker() as db:
+            await db.execute(stmt)
+            await db.commit()
+        return Connected(pending.user_id, pending.server)
+
+    async def _token_request(
+        self, endpoint: str, client: _Client, data: dict[str, str], check: bool
+    ) -> OAuthToken:
+        await self._safe(endpoint, check)
+        headers = {"Accept": "application/json"}
+        if client.auth_method == "client_secret_basic" and client.client_secret:
+            raw = f"{quote(client.client_id, safe='')}:{quote(client.client_secret, safe='')}"
+            headers["Authorization"] = "Basic " + base64.b64encode(raw.encode()).decode()
+        else:
+            data = {**data, "client_id": client.client_id}
+            if client.auth_method == "client_secret_post" and client.client_secret:
+                data["client_secret"] = client.client_secret
+        async with self._http() as http:
+            try:
+                response = await http.post(endpoint, data=data, headers=headers)
+            except httpx.HTTPError as exc:
+                raise OAuthError("token_unavailable", f"cannot reach {endpoint}: {exc}") from exc
+        if response.status_code != 200:
+            code = "token_rejected" if response.status_code in (400, 401) else "token_unavailable"
+            raise OAuthError(code, f"token request failed: {_error_text(response)}")
+        try:
+            token = OAuthToken.model_validate_json(response.content)
+        except ValidationError as exc:
+            raise OAuthError("token_unavailable", "invalid token response") from exc
+        if token.token_type.lower() != "bearer":
+            raise OAuthError("token_unavailable", f"unsupported token type {token.token_type}")
+        return token
+
+    # --- using the token --------------------------------------------------------
+
+    async def access_token(
+        self,
+        user_id: UUID,
+        server: str,
+        server_url: str,
+        *,
+        check: bool = False,
+        min_valid: float = REFRESH_MARGIN,
+    ) -> str | None:
+        """A bearer token for this server, valid for at least `min_valid` seconds when
+        its expiry is known. None if the user isn't connected (or the server's URL
+        changed since). Raises OAuthError when a refresh fails: "token_rejected" means
+        the user must connect again, and the stored token is dropped."""
+        row = await self._row(user_id, server)
+        if row is None or row.token_ciphertext is None or row.server_url != server_url:
+            return None
+        if not _stale(row, min_valid):
+            return json.loads(decrypt(row.token_ciphertext))["access_token"]
+        lock = self._locks.setdefault((user_id, server), asyncio.Lock())
+        async with lock:
+            row = await self._row(user_id, server)  # another run may have refreshed it
+            if row is None or row.token_ciphertext is None or row.server_url != server_url:
+                return None
+            stored = json.loads(decrypt(row.token_ciphertext))
+            if not _stale(row, min_valid):
+                return stored["access_token"]
+            if not stored.get("refresh_token"):
+                await self._drop_token(row.id)
+                raise OAuthError("token_rejected", "the token expired; connect again")
+            data = {"grant_type": "refresh_token", "refresh_token": stored["refresh_token"]}
+            if row.resource:
+                data["resource"] = row.resource
+            client = _Client(**json.loads(decrypt(row.client_ciphertext)))
+            try:
+                token = await self._token_request(row.token_endpoint, client, data, check)
+            except OAuthError as exc:
+                if exc.code == "token_rejected":
+                    await self._drop_token(row.id)
+                raise
+            async with self.sessionmaker() as db:
+                fresh = await db.get(McpOAuthToken, row.id)
+                if fresh is not None:
+                    fresh.token_ciphertext = _seal(token, stored.get("refresh_token"))
+                    fresh.expires_at = _expiry(token)
+                    if token.scope:
+                        fresh.scope = token.scope
+                    await db.commit()
+            return token.access_token
+
+    async def _row(self, user_id: UUID, server: str) -> McpOAuthToken | None:
+        async with self.sessionmaker() as db:
+            return await db.scalar(
+                select(McpOAuthToken).where(
+                    McpOAuthToken.user_id == user_id, McpOAuthToken.server == server
+                )
+            )
+
+    async def _drop_token(self, row_id: UUID) -> None:
+        """Forget the tokens but keep the client registration for the next connect."""
+        async with self.sessionmaker() as db:
+            row = await db.get(McpOAuthToken, row_id)
+            if row is not None:
+                row.token_ciphertext = None
+                row.expires_at = None
+                await db.commit()
+
+    async def connected(self, user_id: UUID) -> dict[str, str]:
+        """server -> the URL its token is for, for each server the user has a token for."""
+        async with self.sessionmaker() as db:
+            rows = await db.execute(
+                select(McpOAuthToken.server, McpOAuthToken.server_url).where(
+                    McpOAuthToken.user_id == user_id, McpOAuthToken.token_ciphertext.is_not(None)
+                )
+            )
+            return {server: url for server, url in rows}
+
+    async def disconnect(self, db: AsyncSession, user_id: UUID, server: str) -> None:
+        """Delete the user's tokens and client registration for this server (caller commits)."""
+        await db.execute(
+            delete(McpOAuthToken).where(
+                McpOAuthToken.user_id == user_id, McpOAuthToken.server == server
+            )
+        )
+        await db.execute(
+            delete(McpOAuthPending).where(
+                McpOAuthPending.user_id == user_id, McpOAuthPending.server == server
+            )
+        )
+
+
+def _seal(token: OAuthToken, old_refresh: str | None) -> bytes:
+    """Encrypt the tokens, keeping the old refresh token if the server didn't rotate it."""
+    return encrypt(
+        json.dumps(
+            {
+                "access_token": token.access_token,
+                "refresh_token": token.refresh_token or old_refresh,
+            }
+        )
+    )
+
+
+def _expiry(token: OAuthToken) -> datetime | None:
+    return _now() + timedelta(seconds=int(token.expires_in)) if token.expires_in else None
+
+
+def _stale(row: McpOAuthToken, min_valid: float) -> bool:
+    return row.expires_at is not None and row.expires_at <= _now() + timedelta(seconds=min_valid)

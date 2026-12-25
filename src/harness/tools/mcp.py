@@ -14,9 +14,17 @@ connection, plus optional `title` and `description` for listing. Two kinds:
   .env would otherwise let every user act as that account. Sharing a credential
   with everyone is then a deliberate admin action (the shared row).
 
+- OAuth: `auth: oauth` (optionally `oauth: {client_id, client_secret, scopes}` for a
+  client the admin registered). Per-user too: each user approves access once
+  (tools/oauth.py), and each run sends their token as `Authorization: Bearer`.
+
 Custom (`user_mcp_servers` table): remote servers (streamable_http/sse) a user
 added; only that user's runs see them. URLs must resolve to public addresses
-unless `custom_mcp_servers.allow_private_networks` is on.
+unless `custom_mcp_servers.allow_private_networks` is on. They authenticate with
+static headers, or with OAuth (`auth = "oauth"`).
+
+A server that needs OAuth but has no usable token is left out of the run, and
+`last_error` says to connect it.
 
 Per-user tools are loaded on demand and cached per (user, server, connection),
 so a run doesn't reconnect to every server each turn, and a dead server is
@@ -43,20 +51,24 @@ from langchain_core.tools import BaseTool
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from harness.config import HarnessConfig
+from harness.config import HarnessConfig, get_settings
 from harness.security import decrypt
 from harness.storage import Credential, UserMcpServer
+from harness.tools.oauth import REFRESH_MARGIN, McpOAuth, OAuthError, PresetClient
 from harness.tools.registry import RegisteredTool, ToolRegistry, register
 
 log = logging.getLogger(__name__)
 
-META_KEYS = {"title", "description"}
+META_KEYS = {"title", "description", "auth", "oauth"}
 CRED_REF = re.compile(r"\$\{cred:(\w+)\}")
 # Server names become the `server` in `server__tool`, so no dots and no "__".
 SERVER_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 LOAD_TIMEOUT = 15.0
 CACHE_TTL = 300.0
 ERROR_TTL = 30.0
+# A cached tool keeps the token it was loaded with, so a token handed to a run must
+# outlive the cache entry.
+TOKEN_MIN_VALID = CACHE_TTL + REFRESH_MARGIN
 
 
 @dataclass(frozen=True)
@@ -66,10 +78,12 @@ class CatalogEntry:
     description: str
     connection: dict[str, Any]
     credentials: tuple[str, ...]  # names of ${cred:NAME} placeholders; empty = shared
+    uses_oauth: bool = False
+    oauth_client: PresetClient | None = None  # None: dynamic client registration
 
     @property
     def per_user(self) -> bool:
-        return bool(self.credentials)
+        return bool(self.credentials) or self.uses_oauth
 
 
 def parse_catalog(servers: dict[str, dict[str, Any]]) -> dict[str, CatalogEntry]:
@@ -77,14 +91,36 @@ def parse_catalog(servers: dict[str, dict[str, Any]]) -> dict[str, CatalogEntry]
     for key, raw in servers.items():
         connection = {k: v for k, v in raw.items() if k not in META_KEYS}
         names = tuple(dict.fromkeys(CRED_REF.findall(json.dumps(connection))))
+        auth = raw.get("auth")
+        if auth not in (None, "oauth"):
+            raise ValueError(f"mcp_servers.{key}.auth must be oauth or left out, not {auth!r}")
+        preset = None
+        if auth == "oauth":
+            if connection.get("transport") not in ("streamable_http", "sse", "http"):
+                raise ValueError(f"mcp_servers.{key}: auth: oauth needs a remote transport")
+            if (oauth := raw.get("oauth") or {}).get("client_id"):
+                preset = PresetClient(
+                    client_id=str(oauth["client_id"]),
+                    client_secret=oauth.get("client_secret") or None,
+                    scopes=tuple(oauth.get("scopes") or ()),
+                )
         catalog[key] = CatalogEntry(
             key=key,
             title=raw.get("title", key),
             description=raw.get("description", ""),
             connection=connection,
             credentials=names,
+            uses_oauth=auth == "oauth",
+            oauth_client=preset,
         )
     return catalog
+
+
+def with_bearer(connection: dict[str, Any], token: str) -> dict[str, Any]:
+    headers = {
+        k: v for k, v in (connection.get("headers") or {}).items() if k.lower() != "authorization"
+    }
+    return {**connection, "headers": {**headers, "Authorization": f"Bearer {token}"}}
 
 
 def fill_credentials(value: Any, creds: dict[str, str]) -> Any:
@@ -152,12 +188,20 @@ class McpTools:
         registry: ToolRegistry,
         cfg: HarnessConfig,
         sessionmaker: async_sessionmaker[AsyncSession],
+        oauth: McpOAuth | None = None,
     ):
         self.registry = registry
         self.cfg = cfg
         self.sessionmaker = sessionmaker
         self.catalog = parse_catalog(cfg.mcp_servers)
         self._cache: dict[tuple[UUID, str, str], _Cached] = {}
+        self._auth_errors: dict[tuple[UUID, str], str] = {}
+        self.oauth = oauth or McpOAuth(
+            cfg.mcp_oauth,
+            sessionmaker,
+            redirect_uri=get_settings().public_base_url.rstrip("/") + "/oauth/callback",
+            check_url=self.check_user_url,
+        )
         if ignored := self.ignored_env_credentials():
             log.warning(
                 "multi_user is on, so these environment variables are not used as MCP "
@@ -177,6 +221,10 @@ class McpTools:
             return []
         names = {n for e in self.catalog.values() for n in e.credentials}
         return sorted(n for n in names if os.environ.get(n))
+
+    async def check_user_url(self, url: str) -> None:
+        """check_url with this config's policy for servers users add (raises ValueError)."""
+        await check_url(url, allow_private=self.cfg.custom_mcp_servers.allow_private_networks)
 
     def shared_connections(self) -> dict[str, dict[str, Any]]:
         """Catalog entries every user shares; bootstrap loads these into the registry."""
@@ -236,8 +284,9 @@ class McpTools:
                         )
                     )
                 )
-            out = [
-                (e.key, fill_credentials(e.connection, creds), False)
+            # (server, connection, user_added, needs a token)
+            found = [
+                (e.key, fill_credentials(e.connection, creds), False, e.uses_oauth)
                 for e in per_user
                 if all(n in creds for n in e.credentials)
             ]
@@ -248,8 +297,37 @@ class McpTools:
                 ):
                     log.warning("skipping user MCP server %s (%s): not allowed", row.name, row.id)
                     continue
-                out.append((row.name, custom_connection(row), True))
-        return out
+                found.append((row.name, custom_connection(row), True, row.auth == "oauth"))
+        # Tokens are fetched after the DB session closes: a refresh is a network call.
+        authorized = await asyncio.gather(
+            *(
+                self.authorize(user_id, name, conn, ua) if oauth else _same(conn)
+                for name, conn, ua, oauth in found
+            )
+        )
+        return [
+            (name, conn, ua)
+            for (name, _, ua, _), conn in zip(found, authorized, strict=True)
+            if conn is not None
+        ]
+
+    async def authorize(
+        self, user_id: UUID, name: str, connection: dict[str, Any], user_added: bool
+    ) -> dict[str, Any] | None:
+        """The connection with the user's bearer token, or None (reason in last_error)."""
+        try:
+            token = await self.oauth.access_token(
+                user_id, name, connection["url"], check=user_added, min_valid=TOKEN_MIN_VALID
+            )
+        except OAuthError as exc:
+            log.warning("OAuth token for %s unavailable for user %s: %s", name, user_id, exc)
+            self._auth_errors[(user_id, name)] = f"{exc}"
+            return None
+        if token is None:
+            self._auth_errors[(user_id, name)] = "not connected: authorize access with OAuth"
+            return None
+        self._auth_errors.pop((user_id, name), None)
+        return with_bearer(connection, token)
 
     async def tools_for(self, user_id: UUID, *, own_servers: bool) -> list[RegisteredTool]:
         conns = await self.connections_for(user_id, own_servers=own_servers)
@@ -300,9 +378,16 @@ class McpTools:
         """Drop cached tools for one of a user's servers (after it changes or is removed)."""
         for k in [k for k in self._cache if k[0] == user_id and k[1] == name]:
             del self._cache[k]
+        self._auth_errors.pop((user_id, name), None)
 
     def last_error(self, user_id: UUID, name: str) -> str | None:
+        if error := self._auth_errors.get((user_id, name)):
+            return error
         for (uid, server, _), cached in self._cache.items():
             if uid == user_id and server == name:
                 return cached.error
         return None
+
+
+async def _same(value: dict[str, Any]) -> dict[str, Any]:
+    return value

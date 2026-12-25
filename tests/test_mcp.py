@@ -447,7 +447,7 @@ async def test_api_add_list_update_delete_own_server(client):
         json={"name": "notes", "url": PUBLIC_URL, "headers": {"Authorization": "Bearer s3cret"}},
     )
     assert r.status_code == 201, r.text
-    assert r.json() == {"server": "notes", "tools": ["notes.search"]}
+    assert r.json() == {"server": "notes", "tools": ["notes.search"], "authorization_url": None}
 
     r = await client.get("/mcp/servers")
     assert r.json()[0]["header_names"] == ["Authorization"]
@@ -493,6 +493,7 @@ async def test_api_connect_and_disconnect_catalog_server(client, cred_name, load
         "description": "per-user service",
         "credentials": [cred_name],
         "connected": False,
+        "oauth": False,
         "uses_shared_credentials": False,
     }
 
@@ -504,7 +505,7 @@ async def test_api_connect_and_disconnect_catalog_server(client, cred_name, load
     ).status_code == 422
 
     r = await client.put("/mcp/catalog/svc/credentials", json={"values": {cred_name: "tok"}})
-    assert r.json() == {"server": "svc", "tools": ["svc.search"]}
+    assert r.json() == {"server": "svc", "tools": ["svc.search"], "authorization_url": None}
     assert loads[-1][1]["headers"] == {"Authorization": "Bearer tok"}
     assert {e["key"]: e for e in (await client.get("/mcp/catalog")).json()}["svc"]["connected"]
     assert "svc.search" in [t["id"] for t in (await client.get("/tools")).json()]

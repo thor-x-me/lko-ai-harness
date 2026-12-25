@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     db_pool_size: int = 20
     db_max_overflow: int = 10
     checkpoint_pool_size: int = 10
+    # Where this server is reached from a browser; OAuth providers redirect users to
+    # <public_base_url>/oauth/callback after they approve access to an MCP server.
+    public_base_url: str = "http://127.0.0.1:8000"
 
     @property
     def sqlalchemy_url(self) -> str:
@@ -92,6 +95,16 @@ class CustomMcpConfig(BaseModel):
     max_per_user: int = 20
 
 
+class McpOAuthConfig(BaseModel):
+    """OAuth for MCP servers (see tools/oauth.py)."""
+
+    client_name: str = "lko-ai-harness"  # shown on providers' consent screens
+    # After the callback, send the browser here with ?server=&status=connected|error
+    # (&message=). None: show a small "you can close this window" page.
+    return_url: str | None = None
+    state_ttl_seconds: int = 600  # how long an authorization link stays valid
+
+
 class SkillsConfig(BaseModel):
     """Skills (see harness/skills.py)."""
 
@@ -110,6 +123,7 @@ class HarnessConfig(BaseModel):
     custom_mcp_servers: CustomMcpConfig = Field(default_factory=CustomMcpConfig)
     approval: ApprovalConfig = Field(default_factory=ApprovalConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
+    mcp_oauth: McpOAuthConfig = Field(default_factory=McpOAuthConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
 
 
