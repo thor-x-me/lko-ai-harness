@@ -52,7 +52,9 @@ mcp_servers:
       Authorization: Bearer ${cred:GITHUB_TOKEN}
 
 # MCP servers users add for themselves (POST /mcp/servers). Only that user sees them.
-# Their tools skip access-control grants (the user's own server and credentials),
+# Who may: with access_control off, everyone; on, admins and users an admin gave
+# can_add_mcp_servers (PATCH /admin/users/{id}). Revoking it switches off servers the
+# user already added. Their tools skip grants (the user's own server and credentials),
 # but approval patterns still apply.
 custom_mcp_servers:
   enabled: true

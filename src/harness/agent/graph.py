@@ -40,6 +40,7 @@ class AgentContext:
     user_id: UUID
     session_id: UUID
     is_admin: bool
+    own_servers: bool = False  # PolicyGate.own_servers_allowed for this user
     grants: list[GrantRule] = field(default_factory=list)
     tools: dict[str, RegisteredTool] = field(default_factory=dict)  # by model-facing name
 
@@ -97,7 +98,9 @@ def build_graph(
 
     async def agent(state: AgentState, runtime: Runtime[AgentContext]) -> dict[str, Any]:
         ctx = runtime.context
-        visible = gate.visible(list(ctx.tools.values()), ctx.grants, ctx.is_admin)
+        visible = gate.visible(
+            list(ctx.tools.values()), ctx.grants, ctx.is_admin, own_servers=ctx.own_servers
+        )
         model = router.with_tools([t.tool for t in visible])
         history = close_tool_calls(state["messages"])
         reply: AIMessage = await model.ainvoke([SystemMessage(agent_cfg.system_prompt), *history])
@@ -134,7 +137,8 @@ def build_graph(
             if entry is None:
                 continue
             args = call.get("args") or {}
-            if gate.check(entry, args, ctx.grants, ctx.is_admin) is Verdict.NEEDS_APPROVAL:
+            verdict = gate.check(entry, args, ctx.grants, ctx.is_admin, own_servers=ctx.own_servers)
+            if verdict is Verdict.NEEDS_APPROVAL:
                 answer = interrupt({"tool": entry.id, "args": args, "tool_call_id": call["id"]})
                 approvals[call["id"]] = answer is True or (
                     isinstance(answer, dict) and bool(answer.get("approved"))
@@ -149,7 +153,7 @@ def build_graph(
             return _tool_error(call, f"unknown tool {call['name']}")
 
         args = call.get("args") or {}
-        verdict = gate.check(entry, args, ctx.grants, ctx.is_admin)
+        verdict = gate.check(entry, args, ctx.grants, ctx.is_admin, own_servers=ctx.own_servers)
         if verdict is Verdict.DENY:
             await audit(ctx, entry.id, "denied", {"args": args})
             return _tool_error(

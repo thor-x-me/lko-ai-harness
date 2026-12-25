@@ -5,10 +5,13 @@ SWITCH 2 (access_control):
   ON  -> denied unless the user holds a grant matching server > tool > arguments.
 Admins bypass grants. Approval patterns apply in both modes.
 
-Tools from MCP servers a user added for themselves skip grants (the server and its
-credentials are the user's own; `custom_mcp_servers.enabled` turns the feature off).
-Approval patterns still apply to them, and `custom_mcp_servers.require_approval`
-pauses every one of their calls.
+Users' own MCP servers: `own_servers_allowed` decides who may add and use them.
+`custom_mcp_servers.enabled` off: nobody. Otherwise, with access_control off:
+everyone; on: admins and users with `can_add_mcp_servers`. Tools from a user's own
+servers skip grants (the server and its credentials are theirs), but are denied
+outright when the user isn't allowed own servers, so revoking the permission
+switches off servers already added. Approval patterns still apply to them, and
+`custom_mcp_servers.require_approval` pauses every one of their calls.
 """
 
 from __future__ import annotations
@@ -61,15 +64,30 @@ class PolicyGate:
     def enforcing(self) -> bool:
         return self.cfg.switches.access_control
 
+    def own_servers_allowed(self, is_admin: bool, can_add_mcp_servers: bool) -> bool:
+        """May this user add MCP servers for themselves, and use the ones they added?"""
+        if not self.cfg.custom_mcp_servers.enabled:
+            return False
+        return not self.enforcing or is_admin or can_add_mcp_servers
+
     async def grants_for(self, user_id: UUID) -> list[GrantRule]:
         async with self.sessionmaker() as db:
             rows = await db.scalars(select(Grant).where(Grant.user_id == user_id))
             return [GrantRule(g.server, g.tool, g.arg_rules or {}) for g in rows]
 
     def visible(
-        self, tools: list[RegisteredTool], grants: list[GrantRule], is_admin: bool
+        self,
+        tools: list[RegisteredTool],
+        grants: list[GrantRule],
+        is_admin: bool,
+        *,
+        own_servers: bool = False,
     ) -> list[RegisteredTool]:
-        """Tools the model may see. Argument rules are checked later, at execution."""
+        """Tools the model may see. Argument rules are checked later, at execution.
+
+        own_servers: the result of `own_servers_allowed` for this user.
+        """
+        tools = [t for t in tools if own_servers or not t.user_added]
         if not self.enforcing or is_admin:
             return tools
         return [t for t in tools if t.user_added or any(g.covers_tool(t) for g in grants)]
@@ -80,7 +98,11 @@ class PolicyGate:
         args: dict[str, Any],
         grants: list[GrantRule],
         is_admin: bool,
+        *,
+        own_servers: bool = False,
     ) -> Verdict:
+        if t.user_added and not own_servers:
+            return Verdict.DENY
         granted = is_admin or t.user_added or any(g.allows(t, args) for g in grants)
         if self.enforcing and not granted:
             return Verdict.DENY

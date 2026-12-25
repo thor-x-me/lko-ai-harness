@@ -26,10 +26,16 @@ class Identity:
     user_id: UUID
     username: str
     is_admin: bool
+    can_add_mcp_servers: bool = False
 
 
 def _identity(user: User) -> Identity:
-    return Identity(user_id=user.id, username=user.username, is_admin=user.is_admin)
+    return Identity(
+        user_id=user.id,
+        username=user.username,
+        is_admin=user.is_admin,
+        can_add_mcp_servers=user.can_add_mcp_servers,
+    )
 
 
 async def ensure_admin(db: AsyncSession) -> User:

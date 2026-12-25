@@ -181,14 +181,20 @@ class McpTools:
                 found[name] = os.environ[name]
         return found
 
-    async def connections_for(self, user_id: UUID) -> list[tuple[str, dict[str, Any], bool]]:
-        """(server, connection, user_added) for each per-user server this user can reach."""
+    async def connections_for(
+        self, user_id: UUID, *, own_servers: bool
+    ) -> list[tuple[str, dict[str, Any], bool]]:
+        """(server, connection, user_added) for each per-user server this user can reach.
+
+        own_servers: PolicyGate.own_servers_allowed for this user; their own servers
+        are skipped without it.
+        """
         per_user = [e for e in self.catalog.values() if e.per_user]
         async with self.sessionmaker() as db:
             needed = {n for e in per_user for n in e.credentials}
             creds = await self.credentials(db, user_id, needed)
             rows = []
-            if self.cfg.custom_mcp_servers.enabled:
+            if own_servers and self.cfg.custom_mcp_servers.enabled:
                 rows = list(
                     await db.scalars(
                         select(UserMcpServer).where(
@@ -211,8 +217,8 @@ class McpTools:
                 out.append((row.name, custom_connection(row), True))
         return out
 
-    async def tools_for(self, user_id: UUID) -> list[RegisteredTool]:
-        conns = await self.connections_for(user_id)
+    async def tools_for(self, user_id: UUID, *, own_servers: bool) -> list[RegisteredTool]:
+        conns = await self.connections_for(user_id, own_servers=own_servers)
         batches = await asyncio.gather(
             *(self._load_cached(user_id, name, conn, ua) for name, conn, ua in conns)
         )

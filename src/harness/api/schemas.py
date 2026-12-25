@@ -60,6 +60,26 @@ class UserIn(BaseModel):
     username: str
     password: str
     is_admin: bool = False
+    can_add_mcp_servers: bool = False
+
+
+class UserPatch(BaseModel):
+    is_admin: bool | None = None
+    can_add_mcp_servers: bool | None = None
+
+
+class UserOut(BaseModel):
+    id: UUID
+    username: str
+    is_admin: bool
+    can_add_mcp_servers: bool  # the stored flag; see MeOut for what it means right now
+
+
+class MeOut(BaseModel):
+    id: UUID
+    username: str
+    is_admin: bool
+    may_add_mcp_servers: bool  # effective: the flag, the switches and custom_mcp_servers.enabled
 
 
 class GrantIn(BaseModel):

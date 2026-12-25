@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -15,10 +16,10 @@ from harness.api.app import app
 from harness.bootstrap import Harness
 from harness.config import AgentConfig, HarnessConfig
 from harness.db import SessionLocal
-from harness.identity import Identity, current_identity
+from harness.identity import Identity, _identity, current_identity
 from harness.policy import PolicyGate, Verdict
 from harness.security import encrypt
-from harness.storage import AuditLog, Credential, User, UserMcpServer
+from harness.storage import AgentSession, AuditLog, Credential, User, UserMcpServer
 from harness.tools import ToolRegistry
 from harness.tools import mcp as mcp_mod
 from harness.tools.mcp import McpTools, check_url, fill_credentials, parse_catalog
@@ -83,9 +84,10 @@ async def shared_cleanup(cred_name):
         await db.commit()
 
 
-def make_cfg(cred_name="TOKEN", **custom) -> HarnessConfig:
+def make_cfg(cred_name="TOKEN", access_control=False, **custom) -> HarnessConfig:
     return HarnessConfig.model_validate(
         {
+            "switches": {"access_control": access_control},
             "models": {"default": "fake/model"},
             "mcp_servers": {
                 "shared": {"transport": "streamable_http", "url": PUBLIC_URL},
@@ -185,22 +187,23 @@ async def test_catalog_credentials_user_beats_shared_beats_env(
 ):
     mcp = McpTools(ToolRegistry(), make_cfg(cred_name), SessionLocal)
 
-    assert "svc.search" not in ids(await mcp.tools_for(user.id))  # not connected yet
+    # Not connected yet.
+    assert "svc.search" not in ids(await mcp.tools_for(user.id, own_servers=True))
 
     monkeypatch.setenv(cred_name, "from-env")
-    assert "svc.search" in ids(await mcp.tools_for(user.id))
+    assert "svc.search" in ids(await mcp.tools_for(user.id, own_servers=True))
     assert loads[-1][1]["headers"] == {"Authorization": "Bearer from-env"}
 
     async with SessionLocal() as db:
         db.add(Credential(user_id=None, name=cred_name, ciphertext=encrypt("shared")))
         await db.commit()
-    await mcp.tools_for(user.id)
+    await mcp.tools_for(user.id, own_servers=True)
     assert loads[-1][1]["headers"] == {"Authorization": "Bearer shared"}
 
     async with SessionLocal() as db:
         db.add(Credential(user_id=user.id, name=cred_name, ciphertext=encrypt("mine")))
         await db.commit()
-    await mcp.tools_for(user.id)
+    await mcp.tools_for(user.id, own_servers=True)
     assert loads[-1][1]["headers"] == {"Authorization": "Bearer mine"}
 
 
@@ -210,7 +213,7 @@ async def test_users_own_servers_are_private_cached_and_filtered(user, loads):
     await add_server(user.id, "old", enabled=False)
     await add_server(user.id, "local")  # reserved name: never loaded
 
-    tools = await mcp.tools_for(user.id)
+    tools = await mcp.tools_for(user.id, own_servers=True)
     assert ids(tools) == ["notes.search"]
     assert tools[0].user_added
     assert loads == [
@@ -224,16 +227,16 @@ async def test_users_own_servers_are_private_cached_and_filtered(user, loads):
         )
     ]
 
-    await mcp.tools_for(user.id)
+    await mcp.tools_for(user.id, own_servers=True)
     assert len(loads) == 1  # cached
 
     mcp.forget(user.id, "notes")
-    await mcp.tools_for(user.id)
+    await mcp.tools_for(user.id, own_servers=True)
     assert len(loads) == 2
 
     other = await _new_user()
     try:
-        assert ids(await mcp.tools_for(other.id)) == []
+        assert ids(await mcp.tools_for(other.id, own_servers=True)) == []
     finally:
         async with SessionLocal() as db:
             await db.execute(delete(User).where(User.id == other.id))
@@ -244,22 +247,22 @@ async def test_failing_server_is_skipped_reported_and_not_retried_at_once(user, 
     mcp = McpTools(ToolRegistry(), make_cfg(), SessionLocal)
     await add_server(user.id, "flaky", url=f"{PUBLIC_URL}/down")
 
-    assert await mcp.tools_for(user.id) == []
+    assert await mcp.tools_for(user.id, own_servers=True) == []
     assert "down" in mcp.last_error(user.id, "flaky")
-    await mcp.tools_for(user.id)
+    await mcp.tools_for(user.id, own_servers=True)
     assert len(loads) == 1
 
 
 async def test_custom_servers_switched_off_are_ignored(user, loads):
     mcp = McpTools(ToolRegistry(), make_cfg(enabled=False), SessionLocal)
     await add_server(user.id, "notes")
-    assert await mcp.tools_for(user.id) == []
+    assert await mcp.tools_for(user.id, own_servers=True) == []
 
 
 async def test_user_added_url_is_checked_when_loaded(user, loads):
     mcp = McpTools(ToolRegistry(), make_cfg(), SessionLocal)
     await add_server(user.id, "sneaky", url="http://127.0.0.1:9/mcp")
-    assert await mcp.tools_for(user.id) == []
+    assert await mcp.tools_for(user.id, own_servers=True) == []
     assert loads == []
     assert "non-public" in mcp.last_error(user.id, "sneaky")
 
@@ -285,9 +288,42 @@ def test_user_added_tools_skip_grants_but_not_approval():
     mine = register("notes", search, user_added=True)
     catalog = register("svc", search)
 
-    assert gate.visible([mine, catalog], [], is_admin=False) == [mine]
+    assert gate.visible([mine, catalog], [], is_admin=False, own_servers=True) == [mine]
     assert gate.check(catalog, {}, [], is_admin=False) is Verdict.DENY
-    assert gate.check(mine, {}, [], is_admin=False) is Verdict.NEEDS_APPROVAL
+    assert gate.check(mine, {}, [], is_admin=False, own_servers=True) is Verdict.NEEDS_APPROVAL
+
+
+def test_who_may_use_their_own_servers():
+    def gate(access_control, enabled=True):
+        cfg = HarnessConfig.model_validate(
+            {
+                "switches": {"access_control": access_control},
+                "models": {"default": "x/y"},
+                "custom_mcp_servers": {"enabled": enabled},
+            }
+        )
+        return PolicyGate(cfg, SessionLocal)
+
+    # access_control off: everyone. On: admins and users with the permission.
+    assert gate(False).own_servers_allowed(is_admin=False, can_add_mcp_servers=False)
+    assert not gate(True).own_servers_allowed(is_admin=False, can_add_mcp_servers=False)
+    assert gate(True).own_servers_allowed(is_admin=False, can_add_mcp_servers=True)
+    assert gate(True).own_servers_allowed(is_admin=True, can_add_mcp_servers=False)
+    # The feature switched off beats everything, admins included.
+    assert not gate(False, enabled=False).own_servers_allowed(True, True)
+
+
+def test_own_server_tools_are_hidden_and_denied_without_the_permission():
+    for access_control in (False, True):
+        cfg = HarnessConfig.model_validate(
+            {"switches": {"access_control": access_control}, "models": {"default": "x/y"}}
+        )
+        gate = PolicyGate(cfg, SessionLocal)
+        mine = register("notes", search, user_added=True)
+        # Admins too: the permission is computed per user before it reaches the gate.
+        for is_admin in (False, True):
+            assert gate.visible([mine], [], is_admin=is_admin, own_servers=False) == []
+            assert gate.check(mine, {}, [], is_admin=is_admin, own_servers=False) is Verdict.DENY
 
 
 # --- agent loop ----------------------------------------------------------------------
@@ -297,17 +333,17 @@ class StaticTools:
     def __init__(self, tools):
         self.tools = tools
 
-    async def tools_for(self, _user_id):
+    async def tools_for(self, _user_id, *, own_servers):
         return self.tools
 
 
-async def test_per_user_tool_runs_through_the_graph(user):
-    """The tool isn't in the compiled ToolNode; the gate hands it over per run."""
+async def _run_own_tool(user, *, can_add):
+    """Run a turn where the model calls a tool from the user's own server."""
     cfg = HarnessConfig.model_validate(
         {"switches": {"access_control": True}, "models": {"default": "fake/model"}}
     )
     gate = PolicyGate(cfg, SessionLocal)
-    router = ScriptedRouter([call("notes__search", q="todo"), AIMessage(content="Found it.")])
+    router = ScriptedRouter([call("notes__search", q="todo"), AIMessage(content="Done.")])
     graph = build_graph(
         router=router,
         registry=ToolRegistry(),
@@ -320,21 +356,33 @@ async def test_per_user_tool_runs_through_the_graph(user):
         graph, gate, StaticTools([register("notes", search, user_added=True)]), max_steps=5
     )
     async with SessionLocal() as db:
-        from harness.storage import AgentSession
-
         s = AgentSession(user_id=user.id)
         db.add(s)
         await db.commit()
 
-    who = Identity(user_id=user.id, username=user.username, is_admin=False)
+    who = Identity(user.id, user.username, is_admin=False, can_add_mcp_servers=can_add)
     result = await rt.send(who, s.id, "find todo")
-
-    assert router.seen_tools[0] == ["notes__search"]
-    assert result.reply == "Found it."
-    assert result.messages[-2].content == "found todo"
     async with SessionLocal() as db:
         rows = await db.scalars(select(AuditLog).where(AuditLog.user_id == user.id))
-        assert [(r.tool, r.decision) for r in rows] == [("notes.search", "allowed")]
+        audit = [(r.tool, r.decision) for r in rows]
+    return router, result, audit
+
+
+async def test_per_user_tool_runs_through_the_graph(user):
+    """The tool isn't in the compiled ToolNode; the gate hands it over per run."""
+    router, result, audit = await _run_own_tool(user, can_add=True)
+    assert router.seen_tools[0] == ["notes__search"]
+    assert result.reply == "Done."
+    assert result.messages[-2].content == "found todo"
+    assert audit == [("notes.search", "allowed")]
+
+
+async def test_own_server_tool_is_blocked_without_the_permission(user):
+    # The model calls it anyway; the gate refuses at execution.
+    router, result, audit = await _run_own_tool(user, can_add=False)
+    assert router.seen_tools[0] == []
+    assert result.messages[-2].status == "error"
+    assert audit == [("notes.search", "denied")]
 
 
 # --- API -----------------------------------------------------------------------------
@@ -426,3 +474,89 @@ async def test_api_connect_and_disconnect_catalog_server(client, cred_name, load
 
     assert (await client.delete("/mcp/catalog/svc/credentials")).status_code == 204
     assert not {e["key"]: e for e in (await client.get("/mcp/catalog")).json()}["svc"]["connected"]
+
+
+# --- per-user permission to add MCP servers (access_control on) -----------------------
+
+
+@pytest.fixture
+async def locked(user, cred_name, loads):
+    """A client with access_control on, acting as `user` as stored in the database (so
+    permission changes apply on the next request). Set `as_admin[0]` to act as admin."""
+    cfg = make_cfg(cred_name, access_control=True)
+    registry = ToolRegistry()
+    mcp = McpTools(registry, cfg, SessionLocal)
+    gate = PolicyGate(cfg, SessionLocal)
+    app.state.harness = Harness(runtime=None, registry=registry, gate=gate, mcp=mcp)  # type: ignore[arg-type]
+    as_admin = [False]
+
+    async def who() -> Identity:
+        async with SessionLocal() as db:
+            me = _identity(await db.get(User, user.id))
+        return replace(me, is_admin=True) if as_admin[0] else me
+
+    app.dependency_overrides[current_identity] = who
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        c.as_admin = as_admin  # type: ignore[attr-defined]
+        yield c
+    app.dependency_overrides.clear()
+    del app.state.harness
+
+
+async def test_adding_servers_needs_the_permission_and_revoking_switches_them_off(locked, user):
+    async def as_admin(fn):
+        locked.as_admin[0] = True
+        try:
+            return await fn()
+        finally:
+            locked.as_admin[0] = False
+
+    def grant(value):
+        url = f"/admin/users/{user.id}"
+        return as_admin(lambda: locked.patch(url, json={"can_add_mcp_servers": value}))
+
+    new = {"name": "notes", "url": PUBLIC_URL}
+    assert (await locked.get("/me")).json()["may_add_mcp_servers"] is False
+    r = await locked.post("/mcp/servers", json=new)
+    assert r.status_code == 403 and "ask an admin" in r.json()["detail"]
+    assert (await locked.get("/mcp/servers")).json() == []
+
+    r = await grant(True)
+    assert r.status_code == 200 and r.json()["can_add_mcp_servers"] is True
+    assert (await locked.get("/me")).json()["may_add_mcp_servers"] is True
+    assert (await locked.post("/mcp/servers", json=new)).status_code == 201
+    assert "notes.search" in [t["id"] for t in (await locked.get("/tools")).json()]
+
+    await grant(False)
+    assert "notes.search" not in [t["id"] for t in (await locked.get("/tools")).json()]
+    assert (await locked.patch("/mcp/servers/notes", json={"enabled": True})).status_code == 403
+    # Still listed, and the user can still remove it.
+    assert [s["name"] for s in (await locked.get("/mcp/servers")).json()] == ["notes"]
+    assert (await locked.delete("/mcp/servers/notes")).status_code == 204
+
+
+async def test_admin_user_endpoints(locked, user):
+    assert (await locked.get("/admin/users")).status_code == 403
+    locked.as_admin[0] = True
+    listed = {u["username"]: u for u in (await locked.get("/admin/users")).json()}
+    assert listed[user.username]["can_add_mcp_servers"] is False
+
+    missing = await locked.patch(f"/admin/users/{uuid.uuid4()}", json={"is_admin": True})
+    assert missing.status_code == 404
+    # The test identity is `user` acting as admin, so this is removing your own role.
+    own = await locked.patch(f"/admin/users/{user.id}", json={"is_admin": False})
+    assert own.status_code == 400
+
+    name = f"test-{uuid.uuid4().hex[:8]}"
+    body = {"username": name, "password": "pw", "can_add_mcp_servers": True}
+    r = await locked.post("/admin/users", json=body)
+    try:
+        assert r.status_code == 201
+        assert (await locked.post("/admin/users", json=body)).status_code == 409
+        listed = {u["username"]: u for u in (await locked.get("/admin/users")).json()}
+        assert listed[name]["can_add_mcp_servers"] is True
+    finally:
+        async with SessionLocal() as db:
+            await db.execute(delete(User).where(User.username == name))
+            await db.commit()

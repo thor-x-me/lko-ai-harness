@@ -42,7 +42,7 @@ class RunResult:
 
 
 class ToolSource(Protocol):
-    async def tools_for(self, user_id: UUID) -> list[RegisteredTool]: ...
+    async def tools_for(self, user_id: UUID, *, own_servers: bool) -> list[RegisteredTool]: ...
 
 
 class SessionBusy(Exception):
@@ -78,11 +78,13 @@ class AgentRuntime:
 
     async def _context(self, who: Identity, session_id: UUID) -> AgentContext:
         grants = await self.gate.grants_for(who.user_id) if self.gate.enforcing else []
-        tools = await self.tools.tools_for(who.user_id)
+        own_servers = self.gate.own_servers_allowed(who.is_admin, who.can_add_mcp_servers)
+        tools = await self.tools.tools_for(who.user_id, own_servers=own_servers)
         return AgentContext(
             user_id=who.user_id,
             session_id=session_id,
             is_admin=who.is_admin,
+            own_servers=own_servers,
             grants=grants,
             tools={t.tool.name: t for t in tools},
         )

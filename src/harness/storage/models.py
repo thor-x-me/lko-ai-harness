@@ -60,6 +60,8 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(120), unique=True)
     password_hash: Mapped[str | None] = mapped_column(Text)
     is_admin: Mapped[bool] = mapped_column(server_default=text("false"))
+    # May add and use their own MCP servers when access_control is on (see PolicyGate).
+    can_add_mcp_servers: Mapped[bool] = mapped_column(server_default=text("false"))
     created_at: Mapped[datetime] = _created()
 
 

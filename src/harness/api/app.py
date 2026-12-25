@@ -135,8 +135,20 @@ async def list_tools(
     who: Identity = Depends(current_identity), h: Harness = Depends(harness)
 ) -> list[s.ToolOut]:
     grants = await h.gate.grants_for(who.user_id) if h.gate.enforcing else []
-    visible = h.gate.visible(await h.mcp.tools_for(who.user_id), grants, who.is_admin)
+    own = h.gate.own_servers_allowed(who.is_admin, who.can_add_mcp_servers)
+    tools = await h.mcp.tools_for(who.user_id, own_servers=own)
+    visible = h.gate.visible(tools, grants, who.is_admin, own_servers=own)
     return [s.ToolOut(id=t.id, description=t.tool.description) for t in visible]
+
+
+@app.get("/me", response_model=s.MeOut)
+async def me(who: Identity = Depends(current_identity), h: Harness = Depends(harness)) -> s.MeOut:
+    return s.MeOut(
+        id=who.user_id,
+        username=who.username,
+        is_admin=who.is_admin,
+        may_add_mcp_servers=h.gate.own_servers_allowed(who.is_admin, who.can_add_mcp_servers),
+    )
 
 
 @app.post("/sessions", response_model=s.SessionOut, status_code=201)
@@ -379,9 +391,17 @@ async def disconnect_catalog_server(
     h.mcp.forget(who.user_id, key)
 
 
-def _custom_enabled(h: Harness = Depends(harness)) -> Harness:
+def _may_add_servers(
+    who: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> Harness:
+    """For adding and changing your own servers. Listing and deleting stay open, so a
+    user who loses the permission can still see and remove what they added."""
     if not h.mcp.cfg.custom_mcp_servers.enabled:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "custom MCP servers are turned off")
+    if not h.gate.own_servers_allowed(who.is_admin, who.can_add_mcp_servers):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "you may not add MCP servers; ask an admin for access"
+        )
     return h
 
 
@@ -429,7 +449,7 @@ async def list_mcp_servers(
 async def add_mcp_server(
     body: s.UserMcpServerIn,
     who: Identity = Depends(current_identity),
-    h: Harness = Depends(_custom_enabled),
+    h: Harness = Depends(_may_add_servers),
 ) -> s.McpToolsOut:
     """Add an MCP server for yourself. It is connected and its tools listed before saving."""
     rules = h.mcp.cfg.custom_mcp_servers
@@ -478,7 +498,7 @@ async def update_mcp_server(
     name: str,
     body: s.UserMcpServerPatch,
     who: Identity = Depends(current_identity),
-    h: Harness = Depends(_custom_enabled),
+    h: Harness = Depends(_may_add_servers),
 ) -> s.UserMcpServerOut:
     async with SessionLocal() as db:
         row = await _own_server(db, who, name)
@@ -513,14 +533,56 @@ async def delete_mcp_server(
     h.mcp.forget(who.user_id, name)
 
 
+def _user_out(user: User) -> s.UserOut:
+    return s.UserOut(
+        id=user.id,
+        username=user.username,
+        is_admin=user.is_admin,
+        can_add_mcp_servers=user.can_add_mcp_servers,
+    )
+
+
+@app.get("/admin/users", response_model=list[s.UserOut], dependencies=[Depends(require_admin)])
+async def list_users(db: AsyncSession = Depends(get_db)) -> list[s.UserOut]:
+    return [_user_out(u) for u in await db.scalars(select(User).order_by(User.username))]
+
+
 @app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin)])
 async def create_user(body: s.UserIn, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
     user = User(
-        username=body.username, password_hash=hash_password(body.password), is_admin=body.is_admin
+        username=body.username,
+        password_hash=hash_password(body.password),
+        is_admin=body.is_admin,
+        can_add_mcp_servers=body.can_add_mcp_servers,
     )
     db.add(user)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{body.username} already exists") from exc
     return {"id": str(user.id)}
+
+
+@app.patch("/admin/users/{user_id}", response_model=s.UserOut)
+async def update_user(
+    user_id: UUID,
+    body: s.UserPatch,
+    who: Identity = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> s.UserOut:
+    """Change a user's admin flag or MCP-server permission. Takes effect on their next
+    request: revoking `can_add_mcp_servers` also switches off servers they added."""
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such user")
+    if body.is_admin is False and user.id == who.user_id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "you cannot remove your own admin role")
+    if body.is_admin is not None:
+        user.is_admin = body.is_admin
+    if body.can_add_mcp_servers is not None:
+        user.can_add_mcp_servers = body.can_add_mcp_servers
+    await db.commit()
+    return _user_out(user)
 
 
 @app.post("/admin/grants", status_code=201, dependencies=[Depends(require_admin)])

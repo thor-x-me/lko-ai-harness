@@ -103,5 +103,12 @@ Run the tests with `uv run pytest` (needs the database running).
   - `GET`/`PATCH`/`DELETE /mcp/servers[/{name}]` manage your servers.
   - Rules for user-added servers live under `custom_mcp_servers`: no stdio, public URLs only by
     default, optional approval for every call, and a per-user limit.
+  - With `access_control` on, only admins and users with `can_add_mcp_servers` may add servers
+    or use the ones they added. Admins set it with `PATCH /admin/users/{id}
+    {"can_add_mcp_servers": true}`. Revoking it switches off servers the user already added,
+    but they can still list and delete them. `GET /me` says whether you may add servers
+    (`may_add_mcp_servers`), so a client knows whether to offer it.
+- Admin endpoints: `GET /admin/users`, `POST /admin/users`, `PATCH /admin/users/{id}`
+  (`is_admin`, `can_add_mcp_servers`) and `POST /admin/grants`.
 - Every tool decision goes to `audit_log`; every model call goes to `usage` (tokens, and cost if
   `models.pricing` lists the model).
