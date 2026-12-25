@@ -85,6 +85,16 @@ class CustomMcpConfig(BaseModel):
     max_per_user: int = 20
 
 
+class SkillsConfig(BaseModel):
+    """Skills (see harness/skills.py)."""
+
+    enabled: bool = True
+    dir: Path = Path("skills")  # shared skills: <dir>/<name>/SKILL.md, loaded at startup
+    user_skills: bool = True  # users may add their own through the API
+    max_bytes: int = 64_000  # per SKILL.md
+    max_per_user: int = 50
+
+
 class HarnessConfig(BaseModel):
     switches: Switches = Field(default_factory=Switches)
     models: ModelsConfig
@@ -92,6 +102,7 @@ class HarnessConfig(BaseModel):
     mcp_servers: dict[str, dict[str, Any]] = Field(default_factory=dict)
     custom_mcp_servers: CustomMcpConfig = Field(default_factory=CustomMcpConfig)
     approval: ApprovalConfig = Field(default_factory=ApprovalConfig)
+    skills: SkillsConfig = Field(default_factory=SkillsConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
 
 

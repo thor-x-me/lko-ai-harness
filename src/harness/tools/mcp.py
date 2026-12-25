@@ -183,7 +183,7 @@ class McpTools:
         return {k: e.connection for k, e in self.catalog.items() if not e.per_user}
 
     def reserved(self, name: str) -> bool:
-        return name == "local" or name in self.catalog
+        return name in ("local", "skills") or name in self.catalog
 
     async def resolve_credentials(
         self, db: AsyncSession, user_id: UUID, names: set[str] | tuple[str, ...]

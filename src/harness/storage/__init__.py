@@ -8,6 +8,7 @@ from harness.storage.models import (
     Usage,
     User,
     UserMcpServer,
+    UserSkill,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "Usage",
     "User",
     "UserMcpServer",
+    "UserSkill",
 ]

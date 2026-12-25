@@ -51,6 +51,25 @@ class HistoryOut(BaseModel):
     items: list[EventOut]
 
 
+class SkillIn(BaseModel):
+    content: str  # the whole SKILL.md: front matter (name, description), then instructions
+
+
+class SkillPatch(BaseModel):
+    enabled: bool
+
+
+class SkillOut(BaseModel):
+    name: str
+    description: str
+    source: Literal["shared", "own"]
+    enabled: bool
+
+
+class SkillDetailOut(SkillOut):
+    content: str
+
+
 class ToolOut(BaseModel):
     id: str
     description: str

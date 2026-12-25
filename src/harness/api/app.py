@@ -31,7 +31,8 @@ from harness.bootstrap import Harness, build_harness
 from harness.db import SessionLocal, get_db
 from harness.identity import Identity, current_identity, ensure_admin, login
 from harness.security import encrypt, hash_password
-from harness.storage import AgentSession, Credential, Grant, User, UserMcpServer
+from harness.skills import SkillStore
+from harness.storage import AgentSession, Credential, Grant, User, UserMcpServer, UserSkill
 from harness.tools import RegisteredTool
 from harness.tools.mcp import custom_connection, fill_credentials
 
@@ -548,6 +549,156 @@ def _user_out(user: User) -> s.UserOut:
 @app.get("/admin/users", response_model=list[s.UserOut], dependencies=[Depends(require_admin)])
 async def list_users(db: AsyncSession = Depends(get_db)) -> list[s.UserOut]:
     return [_user_out(u) for u in await db.scalars(select(User).order_by(User.username))]
+
+
+# --- Skills ------------------------------------------------------------------------
+# Shared skills come from the skills directory; users add their own here.
+
+
+def _skills(h: Harness = Depends(harness)) -> SkillStore:
+    if h.skills is None or not h.skills.cfg.enabled:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "skills are turned off")
+    return h.skills
+
+
+def _own_skills(store: SkillStore = Depends(_skills)) -> SkillStore:
+    if not store.cfg.user_skills:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "adding your own skills is turned off")
+    return store
+
+
+def _parse(store: SkillStore, content: str):
+    try:
+        return store.parse(content)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+
+
+async def _own_skill(db: AsyncSession, who: Identity, name: str) -> UserSkill:
+    row = await db.scalar(
+        select(UserSkill).where(UserSkill.user_id == who.user_id, UserSkill.name == name)
+    )
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such skill of yours")
+    return row
+
+
+def _skill_out(row: UserSkill) -> s.SkillOut:
+    return s.SkillOut(name=row.name, description=row.description, source="own", enabled=row.enabled)
+
+
+@app.get("/skills", response_model=list[s.SkillOut])
+async def list_skills(
+    who: Identity = Depends(current_identity),
+    store: SkillStore = Depends(_skills),
+    db: AsyncSession = Depends(get_db),
+) -> list[s.SkillOut]:
+    """Shared skills, then yours (including disabled ones)."""
+    shared = [
+        s.SkillOut(name=k.name, description=k.description, source="shared", enabled=True)
+        for k in store.shared.values()
+    ]
+    rows = await db.scalars(
+        select(UserSkill).where(UserSkill.user_id == who.user_id).order_by(UserSkill.name)
+    )
+    return shared + [_skill_out(r) for r in rows]
+
+
+@app.get("/skills/{name}", response_model=s.SkillDetailOut)
+async def get_skill(
+    name: str,
+    who: Identity = Depends(current_identity),
+    store: SkillStore = Depends(_skills),
+    db: AsyncSession = Depends(get_db),
+) -> s.SkillDetailOut:
+    if shared := store.shared.get(name):
+        return s.SkillDetailOut(
+            name=shared.name,
+            description=shared.description,
+            source="shared",
+            enabled=True,
+            content=shared.content,
+        )
+    row = await _own_skill(db, who, name)
+    return s.SkillDetailOut(**_skill_out(row).model_dump(), content=row.content)
+
+
+@app.post("/skills", response_model=s.SkillOut, status_code=201)
+async def add_skill(
+    body: s.SkillIn,
+    who: Identity = Depends(current_identity),
+    store: SkillStore = Depends(_own_skills),
+    db: AsyncSession = Depends(get_db),
+) -> s.SkillOut:
+    """Add a skill for yourself from the text of its SKILL.md."""
+    skill = _parse(store, body.content)
+    if skill.name in store.shared:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{skill.name} is a shared skill")
+    count = await db.scalar(
+        select(func.count()).select_from(UserSkill).where(UserSkill.user_id == who.user_id)
+    )
+    if (count or 0) >= store.cfg.max_per_user:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"limit of {store.cfg.max_per_user} skills")
+    row = UserSkill(
+        user_id=who.user_id,
+        name=skill.name,
+        description=skill.description,
+        content=body.content,
+    )
+    db.add(row)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"you already have a skill named {skill.name}"
+        ) from exc
+    return _skill_out(row)
+
+
+@app.put("/skills/{name}", response_model=s.SkillOut)
+async def replace_skill(
+    name: str,
+    body: s.SkillIn,
+    who: Identity = Depends(current_identity),
+    store: SkillStore = Depends(_own_skills),
+    db: AsyncSession = Depends(get_db),
+) -> s.SkillOut:
+    """Replace one of your skills. The name in its front matter must stay the same."""
+    skill = _parse(store, body.content)
+    if skill.name != name:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"front matter name {skill.name!r} doesn't match {name!r}",
+        )
+    row = await _own_skill(db, who, name)
+    row.description, row.content = skill.description, body.content
+    await db.commit()
+    return _skill_out(row)
+
+
+@app.patch("/skills/{name}", response_model=s.SkillOut)
+async def update_skill(
+    name: str,
+    body: s.SkillPatch,
+    who: Identity = Depends(current_identity),
+    db: AsyncSession = Depends(get_db),
+    _store: SkillStore = Depends(_skills),
+) -> s.SkillOut:
+    row = await _own_skill(db, who, name)
+    row.enabled = body.enabled
+    await db.commit()
+    return _skill_out(row)
+
+
+@app.delete("/skills/{name}", status_code=204)
+async def delete_skill(
+    name: str,
+    who: Identity = Depends(current_identity),
+    db: AsyncSession = Depends(get_db),
+    _store: SkillStore = Depends(_skills),
+) -> None:
+    await db.delete(await _own_skill(db, who, name))
+    await db.commit()
 
 
 @app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin)])

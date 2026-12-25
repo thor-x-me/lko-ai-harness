@@ -65,6 +65,16 @@ custom_mcp_servers:
   require_approval: false              # true: every call to a user-added tool needs a yes
   max_per_user: 20
 
+# Skills: SKILL.md files (front matter with name + description, then instructions).
+# Each run lists the user's skills by name and description; the agent loads one with
+# the builtin skills.load_skill tool when a task matches it.
+skills:
+  enabled: true
+  dir: skills              # shared skills for everyone: skills/<name>/SKILL.md, read at startup
+  user_skills: true        # users may add their own (POST /skills); only they see them
+  max_bytes: 64000         # per SKILL.md
+  max_per_user: 50
+
 # Tool calls matching these patterns pause for a human yes/no.
 approval:
   require_for:

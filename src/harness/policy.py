@@ -12,6 +12,9 @@ servers skip grants (the server and its credentials are theirs), but are denied
 outright when the user isn't allowed own servers, so revoking the permission
 switches off servers already added. Approval patterns still apply to them, and
 `custom_mcp_servers.require_approval` pauses every one of their calls.
+
+Builtin tools (`RegisteredTool.builtin`, e.g. `skills.load_skill`) skip grants: they
+read only the user's own data. Approval patterns still apply to them.
 """
 
 from __future__ import annotations
@@ -90,7 +93,9 @@ class PolicyGate:
         tools = [t for t in tools if own_servers or not t.user_added]
         if not self.enforcing or is_admin:
             return tools
-        return [t for t in tools if t.user_added or any(g.covers_tool(t) for g in grants)]
+        return [
+            t for t in tools if t.builtin or t.user_added or any(g.covers_tool(t) for g in grants)
+        ]
 
     def check(
         self,
@@ -103,7 +108,7 @@ class PolicyGate:
     ) -> Verdict:
         if t.user_added and not own_servers:
             return Verdict.DENY
-        granted = is_admin or t.user_added or any(g.allows(t, args) for g in grants)
+        granted = is_admin or t.builtin or t.user_added or any(g.allows(t, args) for g in grants)
         if self.enforcing and not granted:
             return Verdict.DENY
         if any(fnmatchcase(t.id, p) for p in self.cfg.approval.require_for):

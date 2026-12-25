@@ -15,6 +15,7 @@ from harness.config import get_config, get_settings
 from harness.db import SessionLocal
 from harness.llm import ModelRouter
 from harness.policy import PolicyGate
+from harness.skills import SkillStore
 from harness.tools import ToolRegistry
 from harness.tools.mcp import McpTools
 
@@ -25,6 +26,7 @@ class Harness:
     registry: ToolRegistry
     gate: PolicyGate
     mcp: McpTools
+    skills: SkillStore | None = None
 
 
 @asynccontextmanager
@@ -53,6 +55,7 @@ async def build_harness() -> AsyncIterator[Harness]:
 
     gate = PolicyGate(cfg, SessionLocal)
     router = ModelRouter(cfg.models)
+    skills = SkillStore(cfg.skills, SessionLocal)
 
     async with open_checkpointer() as checkpointer:
         graph = build_graph(
@@ -64,8 +67,9 @@ async def build_harness() -> AsyncIterator[Harness]:
             checkpointer=checkpointer,
         )
         yield Harness(
-            runtime=AgentRuntime(graph, gate, mcp, cfg.agent.max_steps),
+            runtime=AgentRuntime(graph, gate, mcp, cfg.agent.max_steps, skills=skills),
             registry=registry,
             gate=gate,
             mcp=mcp,
+            skills=skills,
         )

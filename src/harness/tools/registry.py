@@ -25,6 +25,7 @@ class RegisteredTool:
     name: str
     tool: BaseTool  # .name is the model-facing name
     user_added: bool = False  # from a server the user added for themselves
+    builtin: bool = False  # part of the harness and reads only the user's own data (skills)
 
     @property
     def id(self) -> str:
@@ -38,11 +39,15 @@ def canonical_id(model_name: str) -> str:
     return f"{server}.{name}" if sep else model_name
 
 
-def register(server: str, tool: BaseTool, *, user_added: bool = False) -> RegisteredTool:
+def register(
+    server: str, tool: BaseTool, *, user_added: bool = False, builtin: bool = False
+) -> RegisteredTool:
     """Wrap a tool under its model-facing name `server__tool`."""
     name = tool.name
     tool = tool.model_copy(update={"name": f"{server}{SEP}{name}"})
-    return RegisteredTool(server=server, name=name, tool=tool, user_added=user_added)
+    return RegisteredTool(
+        server=server, name=name, tool=tool, user_added=user_added, builtin=builtin
+    )
 
 
 class ToolRegistry:

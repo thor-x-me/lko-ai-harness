@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from harness.config import AgentConfig
 from harness.llm import ModelRouter
 from harness.policy import GrantRule, PolicyGate, Verdict
+from harness.skills import Skill, skills_prompt
 from harness.storage import AuditLog, Usage
 from harness.tools import RegisteredTool, ToolRegistry
 
@@ -43,6 +44,7 @@ class AgentContext:
     own_servers: bool = False  # PolicyGate.own_servers_allowed for this user
     grants: list[GrantRule] = field(default_factory=list)
     tools: dict[str, RegisteredTool] = field(default_factory=dict)  # by model-facing name
+    skills: dict[str, Skill] = field(default_factory=dict)  # by name; listed in the prompt
 
 
 class AgentState(MessagesState):
@@ -103,7 +105,8 @@ def build_graph(
         )
         model = router.with_tools([t.tool for t in visible])
         history = close_tool_calls(state["messages"])
-        reply: AIMessage = await model.ainvoke([SystemMessage(agent_cfg.system_prompt), *history])
+        system = SystemMessage(agent_cfg.system_prompt + skills_prompt(ctx.skills))
+        reply: AIMessage = await model.ainvoke([system, *history])
 
         usage = reply.usage_metadata or {}
         model_id = router.primary_id

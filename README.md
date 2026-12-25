@@ -117,5 +117,20 @@ Run the tests with `uv run pytest` (needs the database running).
 - Admin endpoints: `GET /admin/users`, `POST /admin/users`, `PATCH /admin/users/{id}`
   (`is_admin`, `can_add_mcp_servers`), `GET`/`PUT`/`DELETE /admin/credentials[/{name}]` and
   `POST /admin/grants`.
+- Skills are `SKILL.md` files: YAML front matter with `name` (lowercase, digits, hyphens) and
+  `description` (what it does and when to use it), then markdown instructions.
+  - Shared skills live in `skills/<name>/SKILL.md` (the folder name must match `name`) and are
+    read at startup. Users add their own with `POST /skills {"content": "<SKILL.md text>"}`,
+    e.g. `jq -Rs '{content: .}' SKILL.md | curl -X POST localhost:8000/skills -H
+    'content-type: application/json' -d @-`. Only they see them, and they can't reuse a shared
+    name.
+  - `GET /skills` lists shared and your own. `GET /skills/{name}` returns the file.
+    `PUT /skills/{name}` replaces yours, `PATCH {"enabled": false}` turns one off, and
+    `DELETE` removes it.
+  - Each run lists only names and descriptions in the system prompt. The agent calls the
+    builtin `skills.load_skill` tool to read a skill's instructions when a task matches, so
+    long skills cost tokens only when used. That tool skips grants, since it reads only your
+    own skills, but it's audited and approval patterns apply. Settings are under `skills` in
+    `config/harness.yaml`.
 - Every tool decision goes to `audit_log`; every model call goes to `usage` (tokens, and cost if
   `models.pricing` lists the model).

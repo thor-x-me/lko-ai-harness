@@ -18,6 +18,7 @@ from harness.agent.events import Event, classify_error, error_event
 from harness.agent.graph import AgentContext
 from harness.identity import Identity
 from harness.policy import PolicyGate
+from harness.skills import Skill, skill_tool
 from harness.tools import RegisteredTool, canonical_id
 
 
@@ -45,6 +46,10 @@ class ToolSource(Protocol):
     async def tools_for(self, user_id: UUID, *, own_servers: bool) -> list[RegisteredTool]: ...
 
 
+class SkillSource(Protocol):
+    async def skills_for(self, user_id: UUID) -> dict[str, Skill]: ...
+
+
 class SessionBusy(Exception):
     """A run is already in progress for this session."""
 
@@ -66,7 +71,15 @@ class StepLimitReached(Exception):
 
 
 class AgentRuntime:
-    def __init__(self, graph: Any, gate: PolicyGate, tools: ToolSource, max_steps: int):
+    def __init__(
+        self,
+        graph: Any,
+        gate: PolicyGate,
+        tools: ToolSource,
+        max_steps: int,
+        skills: SkillSource | None = None,
+    ):
+        self.skills = skills
         self.graph = graph
         self.gate = gate
         self.tools = tools
@@ -80,11 +93,15 @@ class AgentRuntime:
         grants = await self.gate.grants_for(who.user_id) if self.gate.enforcing else []
         own_servers = self.gate.own_servers_allowed(who.is_admin, who.can_add_mcp_servers)
         tools = await self.tools.tools_for(who.user_id, own_servers=own_servers)
+        skills = await self.skills.skills_for(who.user_id) if self.skills else {}
+        if skills:
+            tools = [*tools, skill_tool(skills)]
         return AgentContext(
             user_id=who.user_id,
             session_id=session_id,
             is_admin=who.is_admin,
             own_servers=own_servers,
+            skills=skills,
             grants=grants,
             tools={t.tool.name: t for t in tools},
         )
