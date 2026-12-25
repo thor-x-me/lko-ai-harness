@@ -61,6 +61,13 @@ Run the tests with `uv run pytest` (needs the database running).
 
 ## How it behaves
 
+- Signing in (`POST /auth/login`, and the browser sign-in for OAuth) limits failed attempts
+  over `login_limits.window_seconds`: per username and address, per address, and per
+  username from anywhere (high, so one client can't lock someone out). Past a limit it
+  answers 429 with `Retry-After`, even for the right password. Failures are kept in Postgres,
+  so the limits hold across workers. Behind a reverse proxy, run uvicorn with
+  `--proxy-headers --forwarded-allow-ips=<proxy>` so the address is the client's, not the
+  proxy's.
 - Tools are named `server.tool` (`github.create_pull_request`) in policy, approvals and audit.
   Model APIs reject dots, so the model sees `server__tool`.
 - With `access_control` on, a user sees only tools covered by their grants, and each call is

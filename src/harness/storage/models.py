@@ -83,6 +83,22 @@ class AuthToken(Base):
     created_at: Mapped[datetime] = _created()
 
 
+class LoginFailure(Base):
+    """A failed sign-in, kept for LoginLimitsConfig.window_seconds (harness/logins.py).
+    `username` is as typed, lowercased, whether or not such a user exists."""
+
+    __tablename__ = "login_failures"
+    __table_args__ = (
+        Index("ix_login_failures_username_failed_at", "username", "failed_at"),
+        Index("ix_login_failures_ip_failed_at", "ip", "failed_at"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    username: Mapped[str] = mapped_column(String(150))
+    ip: Mapped[str] = mapped_column(String(64))
+    failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class AgentSession(Base):
     """A conversation. Its id is the LangGraph thread_id."""
 

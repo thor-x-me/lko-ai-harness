@@ -8,6 +8,15 @@ switches:
   # ON:  a tool call is denied unless the user holds a grant (server > tool > arguments).
   access_control: false
 
+# Failed sign-ins allowed per window (POST /auth/login, the OAuth sign-in form). Past a
+# limit, sign-in answers 429 with Retry-After until the oldest failure leaves the window.
+login_limits:
+  enabled: true
+  window_seconds: 900
+  per_user_ip: 5     # one username from one address
+  per_ip: 30         # any usernames from one address
+  per_user: 100      # one username from anywhere; high, so nobody can lock someone out
+
 models:
   # OpenRouter ids are openrouter/<vendor>/<model>, e.g. openrouter/openai/gpt-5.6-terra.
   default: openrouter/anthropic/claude-sonnet-5.5

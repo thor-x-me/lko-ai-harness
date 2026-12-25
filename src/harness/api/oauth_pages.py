@@ -19,6 +19,7 @@ on to the provider and the callback checks nothing.
 from __future__ import annotations
 
 import html
+import math
 import secrets
 from urllib.parse import parse_qs, urlencode
 from uuid import UUID
@@ -29,7 +30,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from harness.bootstrap import Harness
 from harness.config import get_settings
 from harness.db import SessionLocal
-from harness.identity import BROWSER_SCOPE, authenticate, issue_token, token_user
+from harness.identity import BROWSER_SCOPE, issue_token, token_user
+from harness.logins import LoginThrottled, client_ip, sign_in
 from harness.tools.oauth import OAuthError
 
 router = APIRouter(include_in_schema=False)
@@ -117,6 +119,11 @@ def _sign_in(h: Harness, server: str, note: str | None, status: int = 200) -> HT
     return response
 
 
+def _wait(exc: LoginThrottled) -> str:
+    minutes = math.ceil(exc.retry_after / 60)
+    return f"Try again in {minutes} minute{'s' if minutes != 1 else ''}."
+
+
 @router.get("/oauth/start/{pending_id}")
 async def launch(pending_id: UUID, request: Request, h: Harness = Depends(_harness)) -> Response:
     """Send the browser to the provider, once it is signed in as the right user."""
@@ -153,7 +160,18 @@ async def launch_sign_in(
         return _sign_in(h, pending.server, "The form expired. Sign in again.", 400)
 
     async with SessionLocal() as db:
-        user = await authenticate(db, form.get("username", ""), form.get("password", ""))
+        try:
+            user = await sign_in(
+                db,
+                h.mcp.cfg.login_limits,
+                form.get("username", ""),
+                form.get("password", ""),
+                client_ip(request),
+            )
+        except LoginThrottled as exc:
+            response = _sign_in(h, pending.server, f"Too many failed sign-ins. {_wait(exc)}", 429)
+            response.headers["Retry-After"] = str(exc.retry_after)
+            return response
         if user is None:
             return _sign_in(h, pending.server, "Wrong username or password.", 401)
         if user.id != pending.user_id:

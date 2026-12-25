@@ -35,9 +35,10 @@ from harness.api import oauth_pages
 from harness.api import schemas as s
 from harness.bootstrap import Harness, build_harness
 from harness.db import SessionLocal, get_db
-from harness.identity import Identity, current_identity, ensure_admin, login
+from harness.identity import Identity, current_identity, ensure_admin, issue_token
 from harness.keys import credential_name
 from harness.llm import provider_of
+from harness.logins import LoginThrottled, client_ip, sign_in
 from harness.security import encrypt, hash_password
 from harness.skills import SkillStore
 from harness.storage import (
@@ -113,6 +114,15 @@ async def nothing_pending(_: Request, exc: NothingPending) -> JSONResponse:
     )
 
 
+@app.exception_handler(LoginThrottled)
+async def login_throttled(_: Request, exc: LoginThrottled) -> JSONResponse:
+    return JSONResponse(
+        {"detail": str(exc), "retry_after": exc.retry_after},
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        headers={"Retry-After": str(exc.retry_after)},
+    )
+
+
 @app.exception_handler(OAuthError)
 async def oauth_error(_: Request, exc: OAuthError) -> JSONResponse:
     return JSONResponse(
@@ -185,8 +195,20 @@ async def health(db: AsyncSession = Depends(get_db)) -> dict[str, str]:
 
 
 @app.post("/auth/login", response_model=s.TokenOut)
-async def do_login(body: s.LoginIn, db: AsyncSession = Depends(get_db)) -> s.TokenOut:
-    return s.TokenOut(access_token=await login(db, body.username, body.password))
+async def do_login(
+    body: s.LoginIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    h: Harness = Depends(harness),
+) -> s.TokenOut:
+    """A bearer token. Failed attempts are limited (login_limits): past a limit this
+    answers 429 with Retry-After, whether or not the password is right."""
+    user = await sign_in(
+        db, h.mcp.cfg.login_limits, body.username, body.password, client_ip(request)
+    )
+    if user is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid username or password")
+    return s.TokenOut(access_token=await issue_token(db, user.id))
 
 
 @app.get("/tools", response_model=list[s.ToolOut])

@@ -10,8 +10,10 @@ cookie. Each is only accepted where its scope is.
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, status
@@ -62,11 +64,20 @@ async def ensure_admin(db: AsyncSession) -> User:
     return user
 
 
+@cache
+def _dummy_hash() -> str:
+    return hash_password(secrets.token_urlsafe(16))
+
+
 async def authenticate(db: AsyncSession, username: str, password: str) -> User | None:
+    """The user if the password is right. Doesn't limit attempts: sign in through
+    logins.sign_in. An unknown user still costs one hash check, so the response time
+    doesn't say which usernames exist."""
     user = await db.scalar(select(User).where(User.username == username))
-    if user is None or not user.password_hash or not verify_password(user.password_hash, password):
+    if user is None or not user.password_hash:
+        verify_password(_dummy_hash(), password)
         return None
-    return user
+    return user if verify_password(user.password_hash, password) else None
 
 
 async def issue_token(db: AsyncSession, user_id: UUID, scope: str = API_SCOPE) -> str:
@@ -94,13 +105,6 @@ async def token_user(db: AsyncSession, token: str, scope: str) -> User | None:
         )
     )
     return row.scalar_one_or_none()
-
-
-async def login(db: AsyncSession, username: str, password: str) -> str:
-    user = await authenticate(db, username, password)
-    if user is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid username or password")
-    return await issue_token(db, user.id)
 
 
 async def current_identity(

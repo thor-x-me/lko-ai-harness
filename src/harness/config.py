@@ -105,6 +105,18 @@ class McpOAuthConfig(BaseModel):
     state_ttl_seconds: int = 600  # how long an authorization link stays valid
 
 
+class LoginLimitsConfig(BaseModel):
+    """Failed sign-ins allowed per window (POST /auth/login and the OAuth sign-in form).
+    Past a limit, sign-in is refused with 429 until the oldest failure leaves the window."""
+
+    enabled: bool = True
+    window_seconds: int = 900
+    per_user_ip: int = 5  # one username from one address: password guessing
+    per_ip: int = 30  # any usernames from one address: password spraying
+    # One username from any address. High, so one client can't lock someone out.
+    per_user: int = 100
+
+
 class SkillsConfig(BaseModel):
     """Skills (see harness/skills.py)."""
 
@@ -124,6 +136,7 @@ class HarnessConfig(BaseModel):
     approval: ApprovalConfig = Field(default_factory=ApprovalConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     mcp_oauth: McpOAuthConfig = Field(default_factory=McpOAuthConfig)
+    login_limits: LoginLimitsConfig = Field(default_factory=LoginLimitsConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
 
 

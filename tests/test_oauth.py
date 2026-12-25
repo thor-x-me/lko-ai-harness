@@ -26,7 +26,7 @@ from harness.identity import (
 )
 from harness.policy import PolicyGate
 from harness.security import hash_password
-from harness.storage import McpOAuthPending, McpOAuthToken, User
+from harness.storage import LoginFailure, McpOAuthPending, McpOAuthToken, User
 from harness.tools import ToolRegistry
 from harness.tools.mcp import McpTools, check_url, parse_catalog
 from harness.tools.oauth import McpOAuth, OAuthError, PresetClient
@@ -522,6 +522,8 @@ async def multi(provider, loads):  # noqa: F811
     del app.state.harness
     async with SessionLocal() as db:
         await db.execute(delete(User).where(User.id.in_([alice.id, mallory.id])))
+        names = [alice.username.lower(), mallory.username.lower()]
+        await db.execute(delete(LoginFailure).where(LoginFailure.username.in_(names)))
         await db.commit()
 
 
@@ -620,3 +622,20 @@ async def test_unknown_launch_link_says_so(multi):
     async with _browser() as browser:
         r = await browser.get(f"/oauth/start/{uuid.uuid4()}")
         assert r.status_code == 400 and "expired" in r.text
+
+
+async def test_sign_in_form_is_rate_limited(multi):
+    client, alice, _ = multi
+    app.state.harness.mcp.cfg.login_limits.per_user_ip = 2
+    try:
+        launch_url = (await client.post("/mcp/catalog/gh/oauth")).json()["authorization_url"]
+        async with _browser() as browser:
+            for _ in range(2):
+                r = await _sign_in(browser, launch_url, alice.username, "wrong")
+                assert r.status_code == 401
+            r = await _sign_in(browser, launch_url, alice.username, "alice-pw")
+            assert r.status_code == 429 and "Too many failed sign-ins" in r.text
+            assert int(r.headers["retry-after"]) > 0
+            assert "harness_browser" not in browser.cookies
+    finally:
+        app.state.harness.mcp.cfg.login_limits.per_user_ip = 5
