@@ -41,6 +41,7 @@ class AgentContext:
     user_id: UUID
     session_id: UUID
     is_admin: bool
+    model: str | None = None  # model id for this run; None = the router's default
     own_servers: bool = False  # PolicyGate.own_servers_allowed for this user
     grants: list[GrantRule] = field(default_factory=list)
     tools: dict[str, RegisteredTool] = field(default_factory=dict)  # by model-facing name
@@ -103,13 +104,13 @@ def build_graph(
         visible = gate.visible(
             list(ctx.tools.values()), ctx.grants, ctx.is_admin, own_servers=ctx.own_servers
         )
-        model = router.with_tools([t.tool for t in visible])
+        model = router.with_tools([t.tool for t in visible], ctx.model)
         history = close_tool_calls(state["messages"])
         system = SystemMessage(agent_cfg.system_prompt + skills_prompt(ctx.skills))
         reply: AIMessage = await model.ainvoke([system, *history])
 
         usage = reply.usage_metadata or {}
-        model_id = router.primary_id
+        model_id = ctx.model or router.primary_id
         async with sessionmaker() as db:
             db.add(
                 Usage(

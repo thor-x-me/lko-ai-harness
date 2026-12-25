@@ -12,6 +12,9 @@ models:
   # OpenRouter ids are openrouter/<vendor>/<model>, e.g. openrouter/openai/gpt-5.6-terra.
   default: openrouter/anthropic/claude-sonnet-5.5
   fallback: null            # e.g. openai/gpt-5.2
+  # Models users may pick for themselves (PUT /me/model) or a session, as globs over
+  # model ids. The default is always allowed; empty = everyone uses the default.
+  allowed: []               # e.g. ["openrouter/*", "anthropic/claude-*"]
   max_retries: 3
   # Adding a provider is one entry here. kind: openai | anthropic | google | openai_compatible
   providers:

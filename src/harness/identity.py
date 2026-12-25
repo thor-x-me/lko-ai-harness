@@ -27,6 +27,7 @@ class Identity:
     username: str
     is_admin: bool
     can_add_mcp_servers: bool = False
+    model: str | None = None  # the user's preferred model id
 
 
 def _identity(user: User) -> Identity:
@@ -35,6 +36,7 @@ def _identity(user: User) -> Identity:
         username=user.username,
         is_admin=user.is_admin,
         can_add_mcp_servers=user.can_add_mcp_servers,
+        model=user.model,
     )
 
 

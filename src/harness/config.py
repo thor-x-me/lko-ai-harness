@@ -58,6 +58,9 @@ class Pricing(BaseModel):
 class ModelsConfig(BaseModel):
     default: str
     fallback: str | None = None
+    # Models users may pick for themselves or a session, as globs over model ids,
+    # e.g. ["openrouter/*", "anthropic/claude-*"]. The default is always allowed.
+    allowed: list[str] = Field(default_factory=list)
     max_retries: int = 3
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     pricing: dict[str, Pricing] = Field(default_factory=dict)

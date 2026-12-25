@@ -17,6 +17,7 @@ from langgraph.types import Command
 from harness.agent.events import Event, classify_error, error_event
 from harness.agent.graph import AgentContext
 from harness.identity import Identity
+from harness.llm import ModelChoices
 from harness.policy import PolicyGate
 from harness.skills import Skill, skill_tool
 from harness.tools import RegisteredTool, canonical_id
@@ -26,6 +27,7 @@ from harness.tools import RegisteredTool, canonical_id
 class RunResult:
     messages: list[BaseMessage]
     pending_approval: list[dict[str, Any]]  # set when the run paused for a human
+    model: str | None = None  # the model id this run used
 
     @property
     def reply(self) -> str:
@@ -78,8 +80,10 @@ class AgentRuntime:
         tools: ToolSource,
         max_steps: int,
         skills: SkillSource | None = None,
+        models: ModelChoices | None = None,
     ):
         self.skills = skills
+        self.models = models
         self.graph = graph
         self.gate = gate
         self.tools = tools
@@ -89,7 +93,9 @@ class AgentRuntime:
         # In-process only, so with several workers, route a session to one worker.
         self._locks: weakref.WeakValueDictionary[UUID, asyncio.Lock] = weakref.WeakValueDictionary()
 
-    async def _context(self, who: Identity, session_id: UUID) -> AgentContext:
+    async def _context(
+        self, who: Identity, session_id: UUID, session_model: str | None = None
+    ) -> AgentContext:
         grants = await self.gate.grants_for(who.user_id) if self.gate.enforcing else []
         own_servers = self.gate.own_servers_allowed(who.is_admin, who.can_add_mcp_servers)
         tools = await self.tools.tools_for(who.user_id, own_servers=own_servers)
@@ -100,6 +106,8 @@ class AgentRuntime:
             user_id=who.user_id,
             session_id=session_id,
             is_admin=who.is_admin,
+            # The session's choice, else the user's, else the default.
+            model=self.models.resolve(session_model, who.model) if self.models else None,
             own_servers=own_servers,
             skills=skills,
             grants=grants,
@@ -156,28 +164,41 @@ class AgentRuntime:
             yield
 
     async def _run(
-        self, payload: Any, who: Identity, session_id: UUID, *, resuming: bool
+        self,
+        payload: Any,
+        who: Identity,
+        session_id: UUID,
+        *,
+        resuming: bool,
+        model: str | None = None,
     ) -> RunResult:
         async with self._session_run(session_id, resuming=resuming):
+            ctx = await self._context(who, session_id, model)
             try:
                 out = await self.graph.ainvoke(
-                    payload,
-                    config=self._config(session_id),
-                    context=await self._context(who, session_id),
+                    payload, config=self._config(session_id), context=ctx
                 )
             except GraphRecursionError as exc:
                 # The session stays usable: the agent node closes unanswered tool calls.
                 raise StepLimitReached(str(session_id)) from exc
         pending = [i.value for i in out.get("__interrupt__", [])]
-        return RunResult(messages=out.get("messages", []), pending_approval=pending)
-
-    async def send(self, who: Identity, session_id: UUID, text: str) -> RunResult:
-        return await self._run({"messages": [HumanMessage(text)]}, who, session_id, resuming=False)
-
-    async def resume(self, who: Identity, session_id: UUID, approved: bool) -> RunResult:
-        return await self._run(
-            Command(resume={"approved": approved}), who, session_id, resuming=True
+        return RunResult(
+            messages=out.get("messages", []), pending_approval=pending, model=ctx.model
         )
+
+    # `model` is the session's chosen model id (AgentSession.model), if any.
+
+    async def send(
+        self, who: Identity, session_id: UUID, text: str, *, model: str | None = None
+    ) -> RunResult:
+        payload = {"messages": [HumanMessage(text)]}
+        return await self._run(payload, who, session_id, resuming=False, model=model)
+
+    async def resume(
+        self, who: Identity, session_id: UUID, approved: bool, *, model: str | None = None
+    ) -> RunResult:
+        payload = Command(resume={"approved": approved})
+        return await self._run(payload, who, session_id, resuming=True, model=model)
 
     # --- Streaming ------------------------------------------------------------------
     # Same runs as send/resume, as typed events (see agent/events.py). Refusals
@@ -185,21 +206,31 @@ class AgentRuntime:
     # so a caller can turn them into an HTTP error; anything after `run_started`
     # arrives as an `error` event instead. Closing the iterator cancels the run.
 
-    def stream(self, who: Identity, session_id: UUID, text: str) -> AsyncIterator[Event]:
-        return self._stream({"messages": [HumanMessage(text)]}, who, session_id, resuming=False)
+    def stream(
+        self, who: Identity, session_id: UUID, text: str, *, model: str | None = None
+    ) -> AsyncIterator[Event]:
+        payload = {"messages": [HumanMessage(text)]}
+        return self._stream(payload, who, session_id, resuming=False, model=model)
 
     def stream_resume(
-        self, who: Identity, session_id: UUID, approved: bool
+        self, who: Identity, session_id: UUID, approved: bool, *, model: str | None = None
     ) -> AsyncIterator[Event]:
-        return self._stream(Command(resume={"approved": approved}), who, session_id, resuming=True)
+        payload = Command(resume={"approved": approved})
+        return self._stream(payload, who, session_id, resuming=True, model=model)
 
     async def _stream(
-        self, payload: Any, who: Identity, session_id: UUID, *, resuming: bool
+        self,
+        payload: Any,
+        who: Identity,
+        session_id: UUID,
+        *,
+        resuming: bool,
+        model: str | None = None,
     ) -> AsyncIterator[Event]:
         async with self._session_run(session_id, resuming=resuming):
-            ctx = await self._context(who, session_id)
+            ctx = await self._context(who, session_id, model)
             config = self._config(session_id)
-            yield Event("run_started", {"session_id": str(session_id)})
+            yield Event("run_started", {"session_id": str(session_id), "model": ctx.model})
 
             usage = {"input_tokens": 0, "output_tokens": 0}
             paused: list[dict[str, Any]] = []
@@ -231,7 +262,12 @@ class AgentRuntime:
             reply = RunResult(state.values.get("messages", []), paused).reply
             yield Event(
                 "done",
-                {"status": "paused" if paused else "completed", "reply": reply, "usage": usage},
+                {
+                    "status": "paused" if paused else "completed",
+                    "reply": reply,
+                    "usage": usage,
+                    "model": ctx.model,
+                },
             )
 
 

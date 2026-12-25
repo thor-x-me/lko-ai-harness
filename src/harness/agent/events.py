@@ -2,14 +2,14 @@
 
 Every stream starts with `run_started` and ends with exactly one `done` or `error`:
 
-    run_started       {session_id}
+    run_started       {session_id, model}                    model: the model id this run uses
     thinking_delta    {text}                                 model reasoning, as it arrives
     text_delta        {text}                                 model reply text, as it arrives
     tool_call         {tool_call_id, tool, args}             tool is the canonical `server.tool`
     tool_result       {tool_call_id, tool, status, content}  status: success | error
     approval_required {tool_call_id, tool, args}             answer at /approval or /approval/stream
     error             {code, message, retryable}             the run stopped; see ERROR_CODES
-    done              {status, reply, usage}                 status: completed | paused
+    done              {status, reply, usage, model}          status: completed | paused
 
 A tool that fails does not end the run: it is a `tool_result` with status error,
 which the model sees and can react to. `error` is for the run itself failing.

@@ -7,6 +7,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
@@ -117,7 +118,22 @@ async def own_session(
 
 
 def _run_out(result: RunResult) -> s.RunOut:
-    return s.RunOut(reply=result.reply, pending_approval=result.pending_approval)
+    return s.RunOut(
+        reply=result.reply, pending_approval=result.pending_approval, model=result.model
+    )
+
+
+def _check_model(h: Harness, model: str | None) -> None:
+    """Refuse a model id users may not pick (see models.allowed)."""
+    if model is not None and (h.models is None or not h.models.allowed(model)):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"model {model!r} is not allowed; see GET /models",
+        )
+
+
+def _session_out(row: AgentSession) -> s.SessionOut:
+    return s.SessionOut(id=row.id, title=row.title, model=row.model)
 
 
 @app.get("/health")
@@ -149,20 +165,49 @@ async def me(who: Identity = Depends(current_identity), h: Harness = Depends(har
         username=who.username,
         is_admin=who.is_admin,
         may_add_mcp_servers=h.gate.own_servers_allowed(who.is_admin, who.can_add_mcp_servers),
+        model=who.model,
+        effective_model=h.models.resolve(who.model) if h.models else None,
     )
+
+
+@app.get("/models", response_model=s.ModelsOut)
+async def list_models(
+    _: Identity = Depends(current_identity), h: Harness = Depends(harness)
+) -> s.ModelsOut:
+    """The models you may pick for yourself (PUT /me/model) or a session."""
+    if h.models is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "model choice is not configured")
+    return s.ModelsOut(default=h.models.default, allowed=h.models.cfg.allowed)
+
+
+@app.put("/me/model", response_model=s.MeOut)
+async def set_my_model(
+    body: s.ModelPrefIn,
+    who: Identity = Depends(current_identity),
+    h: Harness = Depends(harness),
+    db: AsyncSession = Depends(get_db),
+) -> s.MeOut:
+    """Your default model for sessions that don't pick one. null = the configured default."""
+    _check_model(h, body.model)
+    user = await db.get(User, who.user_id)
+    user.model = body.model
+    await db.commit()
+    return await me(replace(who, model=body.model), h)
 
 
 @app.post("/sessions", response_model=s.SessionOut, status_code=201)
 async def create_session(
     body: s.SessionIn,
     who: Identity = Depends(current_identity),
+    h: Harness = Depends(harness),
     db: AsyncSession = Depends(get_db),
 ) -> s.SessionOut:
-    row = AgentSession(user_id=who.user_id, title=body.title)
+    _check_model(h, body.model)
+    row = AgentSession(user_id=who.user_id, title=body.title, model=body.model)
     db.add(row)
     await db.commit()
     await db.refresh(row)
-    return s.SessionOut(id=row.id, title=row.title)
+    return _session_out(row)
 
 
 @app.get("/sessions", response_model=list[s.SessionOut])
@@ -174,7 +219,26 @@ async def list_sessions(
         .where(AgentSession.user_id == who.user_id)
         .order_by(AgentSession.id.desc())
     )
-    return [s.SessionOut(id=r.id, title=r.title) for r in rows]
+    return [_session_out(r) for r in rows]
+
+
+@app.patch("/sessions/{session_id}", response_model=s.SessionOut)
+async def update_session(
+    body: s.SessionPatch,
+    session: AgentSession = Depends(own_session),
+    h: Harness = Depends(harness),
+) -> s.SessionOut:
+    """Rename a session or change its model. A new model applies from the next message;
+    the conversation so far is kept."""
+    changes = body.model_dump(include=body.model_fields_set)
+    if "model" in changes:
+        _check_model(h, changes["model"])
+    async with SessionLocal() as db:  # own_session gave its connection back
+        row = await db.get(AgentSession, session.id)
+        for key, value in changes.items():
+            setattr(row, key, value)
+        await db.commit()
+        return _session_out(row)
 
 
 @app.get("/sessions/{session_id}/messages", response_model=s.HistoryOut)
@@ -201,7 +265,7 @@ async def send_message(
     who: Identity = Depends(current_identity),
     rt: AgentRuntime = Depends(runtime),
 ) -> s.RunOut:
-    return _run_out(await rt.send(who, session.id, body.text))
+    return _run_out(await rt.send(who, session.id, body.text, model=session.model))
 
 
 @app.post("/sessions/{session_id}/approval", response_model=s.RunOut)
@@ -211,7 +275,7 @@ async def approve(
     who: Identity = Depends(current_identity),
     rt: AgentRuntime = Depends(runtime),
 ) -> s.RunOut:
-    return _run_out(await rt.resume(who, session.id, body.approved))
+    return _run_out(await rt.resume(who, session.id, body.approved, model=session.model))
 
 
 # --- Streaming -----------------------------------------------------------------
@@ -269,7 +333,7 @@ async def send_message_stream(
 ) -> StreamingResponse:
     """Like POST /messages, as server-sent events: text and thinking deltas, tool
     calls and results, approval requests, then `done` or `error`."""
-    return await _sse(rt.stream(who, session.id, body.text))
+    return await _sse(rt.stream(who, session.id, body.text, model=session.model))
 
 
 @app.post("/sessions/{session_id}/approval/stream", response_class=StreamingResponse)
@@ -280,7 +344,7 @@ async def approve_stream(
     rt: AgentRuntime = Depends(runtime),
 ) -> StreamingResponse:
     """Like POST /approval, as server-sent events."""
-    return await _sse(rt.stream_resume(who, session.id, body.approved))
+    return await _sse(rt.stream_resume(who, session.id, body.approved, model=session.model))
 
 
 @app.put("/credentials", status_code=204)

@@ -62,6 +62,7 @@ class User(Base):
     is_admin: Mapped[bool] = mapped_column(server_default=text("false"))
     # May add and use their own MCP servers when access_control is on (see PolicyGate).
     can_add_mcp_servers: Mapped[bool] = mapped_column(server_default=text("false"))
+    model: Mapped[str | None] = mapped_column(String(200))  # preferred model id, or default
     created_at: Mapped[datetime] = _created()
 
 
@@ -87,6 +88,7 @@ class AgentSession(Base):
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
     title: Mapped[str | None] = mapped_column(String(200))
+    model: Mapped[str | None] = mapped_column(String(200))  # overrides the user's choice
     created_at: Mapped[datetime] = _created()
 
 

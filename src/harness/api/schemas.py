@@ -18,11 +18,28 @@ class TokenOut(BaseModel):
 
 class SessionIn(BaseModel):
     title: str | None = None
+    model: str | None = None  # a model id from GET /models; None = your default
+
+
+class SessionPatch(BaseModel):
+    # Only the fields you send change; send "model": null to go back to your default.
+    title: str | None = None
+    model: str | None = None
 
 
 class SessionOut(BaseModel):
     id: UUID
     title: str | None
+    model: str | None  # the session's own choice; None = your default
+
+
+class ModelsOut(BaseModel):
+    default: str
+    allowed: list[str]  # globs over model ids, e.g. "openrouter/*"; the default is always ok
+
+
+class ModelPrefIn(BaseModel):
+    model: str | None  # None = the configured default
 
 
 class MessageIn(BaseModel):
@@ -36,6 +53,7 @@ class ApprovalIn(BaseModel):
 class RunOut(BaseModel):
     reply: str
     pending_approval: list[dict[str, Any]]
+    model: str | None  # the model id that answered
 
 
 class EventOut(BaseModel):
@@ -99,6 +117,8 @@ class MeOut(BaseModel):
     username: str
     is_admin: bool
     may_add_mcp_servers: bool  # effective: the flag, the switches and custom_mcp_servers.enabled
+    model: str | None  # your stored preference; None = the default
+    effective_model: str | None  # what new sessions use (falls back if no longer allowed)
 
 
 class GrantIn(BaseModel):

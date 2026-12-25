@@ -90,7 +90,7 @@ class StreamingRouter:
     def __init__(self, script: list[Turn]):
         self.model = StreamingFake(script=list(script))
 
-    def with_tools(self, _tools):
+    def with_tools(self, _tools, model_id=None):
         return self.model
 
     def cost(self, *_):
@@ -171,7 +171,12 @@ async def test_stream_pauses_for_approval_and_resumes(user):
     [ask] = of(paused, "approval_required")
     assert ask["tool"] == "github.merge_pull_request"
     assert of(paused, "done") == [
-        {"status": "paused", "reply": "", "usage": {"input_tokens": 10, "output_tokens": 5}}
+        {
+            "status": "paused",
+            "reply": "",
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "model": None,  # no ModelChoices wired in: the router's default
+        }
     ]
     assert MERGED == []
 
@@ -379,6 +384,7 @@ async def test_sse_endpoint_streams_events(client):
             "status": "completed",
             "reply": "Merged. ",
             "usage": {"input_tokens": 10, "output_tokens": 5},
+            "model": None,
         },
     )
     assert MERGED == ["a/b#7"]

@@ -132,5 +132,12 @@ Run the tests with `uv run pytest` (needs the database running).
     long skills cost tokens only when used. That tool skips grants, since it reads only your
     own skills, but it's audited and approval patterns apply. Settings are under `skills` in
     `config/harness.yaml`.
+- Model choice: admins list the models users may pick as globs in `models.allowed` (e.g.
+  `["openrouter/*"]`; the default is always allowed). `GET /models` shows them. A user sets a
+  personal default with `PUT /me/model {"model": "..."}` (`null` resets it), and a session
+  can override it with `POST /sessions {"model": "..."}` or `PATCH /sessions/{id}`. Each run
+  uses the session's choice, then the user's, then the default. A choice that's no longer
+  allowed falls back. Responses report the model used (`model` in `/messages` replies and in
+  the `run_started` and `done` events).
 - Every tool decision goes to `audit_log`; every model call goes to `usage` (tokens, and cost if
   `models.pricing` lists the model).
