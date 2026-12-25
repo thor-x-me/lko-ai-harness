@@ -16,7 +16,7 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import delete
 
-from harness.agent import AgentRuntime, ApprovalPending, build_graph
+from harness.agent import AgentRuntime, ApprovalPending, UnknownCursor, build_graph
 from harness.api import app as app_module
 from harness.api.app import app
 from harness.bootstrap import Harness
@@ -268,8 +268,10 @@ async def test_history_replays_the_conversation_in_stream_shapes(user):
     streamed = await collect(rt.stream(who, sid, "how popular is a/b?"))
     await collect(rt.stream(who, sid, "merge a/b#7"))
 
-    status, items = await rt.history(sid)
-    assert status == "paused"
+    page = await rt.history(sid)
+    status, items = page.status, page.items
+    assert status == "paused" and page.before is None
+    assert page.pending[0]["tool"] == "github.merge_pull_request"
     assert [(e.type, e.data.get("text") or e.data.get("tool")) for e in items] == [
         ("user_message", "how popular is a/b?"),
         ("thinking", "Look it up."),
@@ -286,7 +288,8 @@ async def test_history_replays_the_conversation_in_stream_shapes(user):
     assert of(items, "tool_result") == of(streamed, "tool_result")
 
     await collect(rt.stream_resume(who, sid, approved=False))
-    status, items = await rt.history(sid)
+    page = await rt.history(sid)
+    status, items = page.status, page.items
     assert status == "idle"
     assert items[-1].type == "tool_result" and items[-1].data["status"] == "error"
 
@@ -299,19 +302,70 @@ async def test_history_of_a_running_session_shows_saved_steps(user):
 
     run = asyncio.create_task(collect(rt.stream(who, sid, "check a/b")))
     await asyncio.sleep(0.05)  # the run is now inside slow_check
-    status, items = await rt.history(sid)
+    page = await rt.history(sid)
+    status, items = page.status, page.items
     assert status == "running"
     assert [e.type for e in items] == ["user_message", "tool_call"]
 
     SLOW.set()
     await run
-    assert (await rt.history(sid))[0] == "idle"
+    assert (await rt.history(sid)).status == "idle"
 
 
 async def test_history_of_a_new_session_is_empty(user):
     who, sid = user
     rt, *_ = make_runtime([])
-    assert await rt.history(sid) == ("idle", [])
+    page = await rt.history(sid)
+    assert (page.status, page.items, page.pending, page.before) == ("idle", [], [], None)
+
+
+async def test_history_pages_by_turn_from_the_newest(user):
+    who, sid = user
+    look = {"name": "github__get_repo", "args": {"repo": "a/b"}}
+    merge = {"name": "github__merge_pull_request", "args": {"repo": "a/b", "number": 7}}
+    rt, *_ = make_runtime(
+        [
+            Turn(text="One."),
+            Turn(calls=[look]),
+            Turn(text="Two."),
+            Turn(text="Three."),
+            Turn(calls=[merge]),
+        ]
+    )
+    for text in ("first", "second", "third", "fourth"):
+        await collect(rt.stream(who, sid, text))
+
+    def said(page):
+        return [e.data.get("text") or e.type for e in page.items]
+
+    newest = await rt.history(sid, turns=2)
+    assert said(newest) == ["third", "Three. ", "fourth", "tool_call", "approval_required"]
+    assert newest.pending and newest.before
+
+    older = await rt.history(sid, turns=2, before=newest.before)
+    # The second turn's tool call and its result stay together on one page.
+    assert said(older) == ["first", "One. ", "second", "tool_call", "tool_result", "Two. "]
+    assert older.before is None
+    assert older.pending == newest.pending  # still paused, but no approval item here
+
+    assert said(await rt.history(sid, turns=1, before=newest.before)) == [
+        "second",
+        "tool_call",
+        "tool_result",
+        "Two. ",
+    ]
+    everything = await rt.history(sid)
+    assert len(everything.items) == len(older.items) + len(newest.items)
+
+    with pytest.raises(UnknownCursor):
+        await rt.history(sid, before="not-a-message")
+    ai_id = next(  # a cursor must be the start of a turn, not any message
+        m.id
+        for m in (await rt.graph.aget_state(rt._config(sid))).values["messages"]
+        if m.type == "ai"
+    )
+    with pytest.raises(UnknownCursor):
+        await rt.history(sid, before=ai_id)
 
 
 # --- SSE endpoints ---------------------------------------------------------------
@@ -425,6 +479,25 @@ async def test_history_endpoint(client):
         "approval_required",
     ]
     assert body["items"][0]["data"] == {"text": "merge a/b#7"}
+    assert body["before"] is None
+
+
+async def test_history_endpoint_pages(client):
+    client.install([Turn(text="A."), Turn(text="B."), Turn(text="C.")])
+    sid = await client.new_session()
+    for text in ("one", "two", "three"):
+        await client.post(f"/sessions/{sid}/messages/stream", json={"text": text})
+
+    body = (await client.get(f"/sessions/{sid}/messages", params={"turns": 2})).json()
+    assert [i["data"]["text"] for i in body["items"]] == ["two", "B. ", "three", "C. "]
+    r = await client.get(f"/sessions/{sid}/messages", params={"before": body["before"]})
+    assert [i["data"]["text"] for i in r.json()["items"]] == ["one", "A. "]
+    assert r.json()["before"] is None
+
+    assert (
+        await client.get(f"/sessions/{sid}/messages", params={"before": "x"})
+    ).status_code == 400
+    assert (await client.get(f"/sessions/{sid}/messages", params={"turns": 0})).status_code == 422
 
 
 async def test_history_endpoint_hides_other_users_sessions(client):

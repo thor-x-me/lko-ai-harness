@@ -44,6 +44,24 @@ class RunResult:
         return ""
 
 
+@dataclass
+class HistoryPage:
+    """Some turns of a saved conversation (see AgentRuntime.history).
+
+    before: cursor for the next older page (the first message id of this page's oldest
+    turn), or None when this page reaches the start of the conversation.
+    pending: approvals the session waits on, whichever page this is."""
+
+    status: str  # running, paused or idle
+    items: list[Event]
+    pending: list[dict[str, Any]]
+    before: str | None
+
+
+class UnknownCursor(ValueError):
+    """A history cursor that isn't the start of a turn in this conversation."""
+
+
 class ToolSource(Protocol):
     async def tools_for(self, user_id: UUID, *, own_servers: bool) -> list[RegisteredTool]: ...
 
@@ -149,22 +167,50 @@ class AgentRuntime:
         lock = self._locks.get(session_id)
         return lock is not None and lock.locked()
 
-    async def history(self, session_id: UUID) -> tuple[str, list[Event]]:
-        """The saved conversation as events: (status, items).
+    async def history(
+        self, session_id: UUID, *, turns: int | None = None, before: str | None = None
+    ) -> HistoryPage:
+        """The saved conversation as events, newest `turns` turns first in time order.
+
+        A turn is a user message and everything up to the next one, so a page never
+        splits a tool call from its result. `before` (a previous page's cursor) pages
+        back from there; None means the newest turns. turns=None: all of them.
 
         Items use the stream's shapes, whole instead of as deltas: user_message,
-        thinking, text, tool_call, tool_result, and approval_required at the end when
-        the session is paused. Status is running, paused or idle. A run in progress
-        shows what it has saved so far (each finished step).
+        thinking, text, tool_call, tool_result, and approval_required at the end of the
+        newest page when the session is paused. A run in progress shows what it has
+        saved so far (each finished step). Raises UnknownCursor for a bad `before`.
         """
         state = await self.graph.aget_state(self._config(session_id))
+        messages: list[BaseMessage] = state.values.get("messages", [])
+        end = len(messages)
+        if before is not None:
+            end = next(
+                (
+                    i
+                    for i, m in enumerate(messages)
+                    if m.id == before and isinstance(m, HumanMessage)
+                ),
+                -1,
+            )
+            if end < 0:
+                raise UnknownCursor(before)
+        starts = [i for i, m in enumerate(messages[:end]) if isinstance(m, HumanMessage)]
+        start = 0 if turns is None or len(starts) <= turns else starts[-turns]
+
         items: list[Event] = []
-        for msg in state.values.get("messages", []):
+        for msg in messages[start:end]:
             items.extend(_history_events(msg))
         pending = [i.value for i in state.interrupts]
-        items.extend(Event("approval_required", p) for p in pending)
+        if before is None:
+            items.extend(Event("approval_required", p) for p in pending)
         status = "running" if self.is_running(session_id) else "paused" if pending else "idle"
-        return status, items
+        return HistoryPage(
+            status=status,
+            items=items,
+            pending=pending,
+            before=messages[start].id if start > 0 else None,
+        )
 
     @asynccontextmanager
     async def _session_run(self, session_id: UUID, *, resuming: bool) -> AsyncIterator[None]:

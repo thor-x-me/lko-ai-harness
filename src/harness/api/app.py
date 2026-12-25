@@ -9,7 +9,7 @@ from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import (
     JSONResponse,
     Response,
@@ -28,6 +28,7 @@ from harness.agent import (
     RunResult,
     SessionBusy,
     StepLimitReached,
+    UnknownCursor,
 )
 from harness.agent.events import classify_error
 from harness.agent.runs import Run
@@ -68,6 +69,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="GitHub Agent Harness", lifespan=lifespan)
+MAX_HISTORY_TURNS = 200
 app.include_router(oauth_pages.router)
 
 
@@ -403,18 +405,29 @@ async def update_session(
 
 @app.get("/sessions/{session_id}/messages", response_model=s.HistoryOut)
 async def session_history(
-    session: AgentSession = Depends(own_session), rt: AgentRuntime = Depends(runtime)
+    turns: int = Query(default=20, ge=1, le=MAX_HISTORY_TURNS),
+    before: str | None = None,
+    session: AgentSession = Depends(own_session),
+    rt: AgentRuntime = Depends(runtime),
 ) -> s.HistoryOut:
-    """The conversation so far, in the stream's event shapes (whole, not deltas), so a
-    client can rebuild the chat after a reload. `status` says whether a run is going
-    (`running`) or waiting on `pending_approval` (`paused`)."""
-    status_, items = await rt.history(session.id)
+    """The conversation in the stream's event shapes (whole, not deltas), so a client
+    can rebuild the chat after a reload. Paged by turn (a user message and what
+    followed it), newest first: the response's `before`, sent back as `?before=`,
+    gets the turns before those. `status` says whether a run is going (`running`) or
+    waiting on `pending_approval` (`paused`); both are on every page."""
+    try:
+        page = await rt.history(session.id, turns=turns, before=before)
+    except UnknownCursor as exc:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "before is not a turn in this session"
+        ) from exc
     return s.HistoryOut(
         session_id=session.id,
         title=session.title,
-        status=status_,
-        pending_approval=[e.data for e in items if e.type == "approval_required"],
-        items=[s.EventOut(type=e.type, data=e.data) for e in items],
+        status=page.status,
+        pending_approval=page.pending,
+        items=[s.EventOut(type=e.type, data=e.data) for e in page.items],
+        before=page.before,
     )
 
 

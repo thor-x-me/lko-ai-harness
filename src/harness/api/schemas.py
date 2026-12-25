@@ -93,6 +93,8 @@ class HistoryOut(BaseModel):
     status: Literal["idle", "running", "paused"]
     pending_approval: list[dict[str, Any]]
     items: list[EventOut]
+    # Older turns exist: GET again with ?before=<this>. None: items start at the beginning.
+    before: str | None = None
 
 
 class SkillIn(BaseModel):

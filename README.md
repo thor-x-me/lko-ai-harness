@@ -105,9 +105,14 @@ Run the tests with `uv run pytest` (needs the database running).
   a new run while one is going is a 409 that points to both.
 - `GET /sessions/{id}/messages` returns the conversation so far, so a client can rebuild a
   chat after a reload: `{session_id, title, status: idle|running|paused, pending_approval,
-  items}`. Each item is `{type, data}` in the stream's shapes, whole instead of as deltas:
-  `user_message`, `thinking`, `text`, `tool_call`, `tool_result`, and `approval_required` at
-  the end when paused.
+  items, before}`. Each item is `{type, data}` in the stream's shapes, whole instead of as
+  deltas: `user_message`, `thinking`, `text`, `tool_call`, `tool_result`, and
+  `approval_required` at the end when paused.
+  It's paged by turn (a user message and everything after it, so a tool call and its result
+  are never split), newest first: `?turns=` (default 20, at most 200) sets the page size.
+  When older turns exist, `before` is set; send it back as `?before=` for the turns before
+  those. `status` and `pending_approval` are on every page; the `approval_required` items
+  only on the newest.
 - Conversation state is checkpointed in Postgres by `langgraph-checkpoint-postgres`, which
   manages its own `checkpoint*` tables (created on startup, excluded from Alembic).
 - MCP servers, per user:
