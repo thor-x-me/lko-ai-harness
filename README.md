@@ -84,9 +84,17 @@ Run the tests with `uv run pytest` (needs the database running).
 
   Every stream ends with one `done` or `error`. A failed tool is a `tool_result` with status
   `error`, not an `error` event. Refusals (session busy, approval pending) are HTTP 409s before
-  the stream starts. `: ping` comments keep idle connections open, and disconnecting cancels
-  the run. Try it with `curl -N -X POST localhost:8000/sessions/<id>/messages/stream
-  -H 'content-type: application/json' -d '{"text": "hi"}'`.
+  the stream starts. `: ping` comments keep idle connections open. Try it with
+  `curl -N -X POST localhost:8000/sessions/<id>/messages/stream -H
+  'content-type: application/json' -d '{"text": "hi"}'`.
+- Streamed runs keep going if the client disconnects. Every event has an SSE `id`
+  (`<run id>:<seq>`). Reconnect with `GET /sessions/{id}/events` and `Last-Event-ID: <last id>`
+  (a browser `EventSource` sends it by itself) or `?after=<seq>` to get the events you missed,
+  then the live ones. If the missed events are no longer buffered, a `resync` event comes first:
+  reload `GET /sessions/{id}/messages`, then carry on. A finished run's events stay available
+  for 5 minutes; after that you get 204. `POST /sessions/{id}/cancel` stops a streamed run: its
+  stream ends with an `error` whose code is `cancelled`, and the session stays usable. Starting
+  a new run while one is going is a 409 that points to both.
 - `GET /sessions/{id}/messages` returns the conversation so far, so a client can rebuild a
   chat after a reload: `{session_id, title, status: idle|running|paused, pending_approval,
   items}`. Each item is `{type, data}` in the stream's shapes, whole instead of as deltas:

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from harness.agent import AgentRuntime, build_graph
+from harness.agent.runs import RunManager
 from harness.config import get_config, get_settings
 from harness.db import SessionLocal
 from harness.keys import UserKeys
@@ -31,6 +32,7 @@ class Harness:
     models: ModelChoices | None = None
     keys: UserKeys | None = None
     router: ModelRouter | None = None
+    runs: RunManager = field(default_factory=RunManager)  # streamed runs, for reconnecting
 
 
 @asynccontextmanager

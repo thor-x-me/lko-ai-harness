@@ -11,6 +11,10 @@ Every stream starts with `run_started` and ends with exactly one `done` or `erro
     error             {code, message, retryable}             the run stopped; see ERROR_CODES
     done              {status, reply, usage, model}          status: completed | paused
 
+Over SSE each event also has an `id: <run id>:<seq>`, and a reconnecting client may
+first get `resync {reason}` when events it missed are no longer buffered (see
+agent/runs.py).
+
 A tool that fails does not end the run: it is a `tool_result` with status error,
 which the model sees and can react to. `error` is for the run itself failing.
 """
@@ -26,6 +30,7 @@ log = logging.getLogger(__name__)
 
 ERROR_CODES = {
     "step_limit": "the agent reached its step limit (agent.max_steps) before finishing",
+    "cancelled": "the run was cancelled",
     "provider_auth": "the model provider rejected the API key",
     "rate_limited": "the model provider is rate limiting requests",
     "provider_unavailable": "the model provider is unavailable",
@@ -40,8 +45,9 @@ class Event:
     type: str
     data: dict[str, Any]
 
-    def sse(self) -> str:
-        return f"event: {self.type}\ndata: {json.dumps(self.data, default=str)}\n\n"
+    def sse(self, event_id: str | None = None) -> str:
+        head = f"id: {event_id}\n" if event_id else ""
+        return f"{head}event: {self.type}\ndata: {json.dumps(self.data, default=str)}\n\n"
 
 
 def error_event(code: str, detail: str | None = None, *, retryable: bool = False) -> Event:

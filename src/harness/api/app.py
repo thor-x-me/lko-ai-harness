@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,8 +9,8 @@ from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
@@ -21,7 +19,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from harness.agent import (
     AgentRuntime,
     ApprovalPending,
-    Event,
     MissingApiKey,
     NothingPending,
     RunResult,
@@ -29,6 +26,7 @@ from harness.agent import (
     StepLimitReached,
 )
 from harness.agent.events import classify_error
+from harness.agent.runs import Run
 from harness.api import schemas as s
 from harness.bootstrap import Harness, build_harness
 from harness.db import SessionLocal, get_db
@@ -56,7 +54,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await ensure_admin(db)
     async with build_harness() as harness:
         app.state.harness = harness
-        yield
+        try:
+            yield
+        finally:
+            await harness.runs.close()
 
 
 app = FastAPI(title="GitHub Agent Harness", lifespan=lifespan)
@@ -65,7 +66,10 @@ app = FastAPI(title="GitHub Agent Harness", lifespan=lifespan)
 @app.exception_handler(SessionBusy)
 async def session_busy(_: Request, exc: SessionBusy) -> JSONResponse:
     return JSONResponse(
-        {"detail": "a run is already in progress for this session"},
+        {
+            "detail": "a run is already in progress for this session; follow it with "
+            "GET /sessions/{id}/events or stop it with POST /sessions/{id}/cancel"
+        },
         status_code=status.HTTP_409_CONFLICT,
     )
 
@@ -400,42 +404,23 @@ async def approve(
 
 # --- Streaming -----------------------------------------------------------------
 # Server-sent events; the event types are documented in harness/agent/events.py.
+# A streamed run executes in the background (agent/runs.py): the response follows
+# it, disconnecting doesn't stop it, and GET /events reconnects to it.
 
 HEARTBEAT_SECONDS = 15.0
 
 
-async def _sse(events: AsyncIterator[Event]) -> StreamingResponse:
-    # Pull the first event here: refusals (busy, approval pending, nothing pending)
-    # raise before it, and become ordinary HTTP errors instead of a broken stream.
-    first = await anext(events)
-    queue: asyncio.Queue[Event | None] = asyncio.Queue()
-
-    async def produce() -> None:
-        try:
-            async for event in events:
-                await queue.put(event)
-        finally:
-            await queue.put(None)
+def _follow(run: Run, after: int = 0) -> StreamingResponse:
+    """An SSE response that follows `run` from the event after `after`."""
 
     async def body() -> AsyncIterator[str]:
-        # The run lives in its own task so the response can send heartbeats while a
-        # tool runs; proxies drop idle connections. Disconnecting cancels the run.
-        task = asyncio.create_task(produce())
-        try:
-            yield first.sse()
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), HEARTBEAT_SECONDS)
-                except TimeoutError:
-                    yield ": ping\n\n"
-                    continue
-                if event is None:
-                    break
-                yield event.sse()
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        # Heartbeats keep proxies from dropping the connection while a tool runs.
+        async for item in run.subscribe(after, heartbeat=HEARTBEAT_SECONDS):
+            if item is None:
+                yield ": ping\n\n"
+            else:
+                seq, event = item
+                yield event.sse(run.event_id(seq))
 
     return StreamingResponse(
         body(),
@@ -450,10 +435,13 @@ async def send_message_stream(
     session: AgentSession = Depends(own_session),
     who: Identity = Depends(current_identity),
     rt: AgentRuntime = Depends(runtime),
+    h: Harness = Depends(harness),
 ) -> StreamingResponse:
     """Like POST /messages, as server-sent events: text and thinking deltas, tool
-    calls and results, approval requests, then `done` or `error`."""
-    return await _sse(rt.stream(who, session.id, body.text, model=session.model))
+    calls and results, approval requests, then `done` or `error`. Refusals (busy,
+    approval pending, missing API key) are HTTP errors before the stream starts."""
+    events = rt.stream(who, session.id, body.text, model=session.model)
+    return _follow(await h.runs.start(session.id, events))
 
 
 @app.post("/sessions/{session_id}/approval/stream", response_class=StreamingResponse)
@@ -462,9 +450,46 @@ async def approve_stream(
     session: AgentSession = Depends(own_session),
     who: Identity = Depends(current_identity),
     rt: AgentRuntime = Depends(runtime),
+    h: Harness = Depends(harness),
 ) -> StreamingResponse:
     """Like POST /approval, as server-sent events."""
-    return await _sse(rt.stream_resume(who, session.id, body.approved, model=session.model))
+    events = rt.stream_resume(who, session.id, body.approved, model=session.model)
+    return _follow(await h.runs.start(session.id, events))
+
+
+@app.get(
+    "/sessions/{session_id}/events",
+    response_class=StreamingResponse,
+    responses={204: {"description": "no streamed run to reconnect to"}},
+)
+async def reconnect(
+    session: AgentSession = Depends(own_session),
+    h: Harness = Depends(harness),
+    last_event_id: str | None = Header(default=None),
+    after: int | None = None,
+) -> Response:
+    """Reconnect to the session's streamed run: the events you missed, then live ones
+    until it ends. Send the last `id` you received as `Last-Event-ID` (EventSource does
+    this by itself), or `?after=<seq>` for the current run. An id from an earlier run
+    replays the current one from its start. 204 when there is no run to follow: it
+    finished more than a few minutes ago (use GET /messages) or was never streamed."""
+    run = h.runs.get(session.id)
+    if run is None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if after is None:
+        run_id, _, seq = (last_event_id or "").partition(":")
+        after = int(seq) if run_id == run.id and seq.isdigit() else 0
+    return _follow(run, after)
+
+
+@app.post("/sessions/{session_id}/cancel", status_code=204)
+async def cancel_run(
+    session: AgentSession = Depends(own_session), h: Harness = Depends(harness)
+) -> None:
+    """Stop the session's streamed run. Its stream ends with `error` code `cancelled`;
+    tool calls it had started get an error result, and the session stays usable."""
+    if not await h.runs.cancel(session.id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "no streamed run is in progress")
 
 
 @app.put("/credentials", status_code=204)
