@@ -12,7 +12,9 @@ end can still read the tail. A buffer keeps at most MAX_EVENTS; a subscriber tha
 asks for events already dropped gets a `resync` event first, which says to reload
 the saved conversation (GET /sessions/{id}/messages) and carry on from there.
 
-In-process: with several workers, a client must reconnect to the same worker.
+In-process: with several workers, a client must reconnect to the worker running the
+run (others answer 409). Cancelling works from any worker through the run's lease
+(agent/leases.py).
 """
 
 from __future__ import annotations

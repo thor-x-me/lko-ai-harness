@@ -103,6 +103,13 @@ Run the tests with `uv run pytest` (needs the database running).
   for 5 minutes; after that you get 204. `POST /sessions/{id}/cancel` stops a streamed run: its
   stream ends with an `error` whose code is `cancelled`, and the session stays usable. Starting
   a new run while one is going is a 409 that points to both.
+- Several workers (`uvicorn --workers N`, or several hosts on one database): a session runs
+  one run at a time across all of them, through a lease in Postgres (`session_runs`) that its
+  run renews every 10 s and that lapses 30 s after a worker dies. `POST /sessions/{id}/cancel`
+  works from any worker: on the one running it, 204; on another, 202, and the run stops
+  within about 10 s. Event buffers stay in the worker running the run, so
+  `GET /sessions/{id}/events` on another worker answers 409 (follow `GET /messages` instead,
+  or route each session to one worker, e.g. by hashing the session id at the proxy).
 - `GET /sessions/{id}/messages` returns the conversation so far, so a client can rebuild a
   chat after a reload: `{session_id, title, status: idle|running|paused, pending_approval,
   items, before}`. Each item is `{type, data}` in the stream's shapes, whole instead of as

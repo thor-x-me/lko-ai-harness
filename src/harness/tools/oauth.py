@@ -29,6 +29,7 @@ import base64
 import json
 import logging
 import secrets
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -51,7 +52,7 @@ from mcp.client.auth.utils import (
 from mcp.shared.auth import OAuthClientMetadata, OAuthMetadata, OAuthToken
 from mcp.shared.auth_utils import check_resource_allowed, resource_url_from_server_url
 from pydantic import AnyUrl, ValidationError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -65,6 +66,10 @@ HTTP_TIMEOUT = 15.0
 # Refresh a token this long before it expires, so one that a run picked up stays valid
 # for the run (the caller can ask for more, e.g. to cover its tool cache).
 REFRESH_MARGIN = 60.0
+# How long a worker may hold the right to refresh a token: longer than a token request
+# can take, so a live claim is never stolen; a crashed worker's claim lapses after it.
+CLAIM_SECONDS = HTTP_TIMEOUT + 15
+CLAIM_POLL = 0.25
 _GONE = "this authorization link is unknown, used or expired; start again"
 MCP_PROTOCOL_VERSION = "2025-06-18"
 
@@ -555,36 +560,82 @@ class McpOAuth:
             return None
         if not _stale(row, min_valid):
             return json.loads(decrypt(row.token_ciphertext))["access_token"]
+        # The lock stops this worker's runs from refreshing together; the claim on the
+        # row (refreshing_until) stops other workers'. A run that loses waits for the
+        # winner's new token instead of spending the refresh token a second time.
         lock = self._locks.setdefault((user_id, server), asyncio.Lock())
         async with lock:
-            row = await self._row(user_id, server)  # another run may have refreshed it
-            if row is None or row.token_ciphertext is None or row.server_url != server_url:
-                return None
-            stored = json.loads(decrypt(row.token_ciphertext))
-            if not _stale(row, min_valid):
-                return stored["access_token"]
-            if not stored.get("refresh_token"):
-                await self._drop_token(row.id)
-                raise OAuthError("token_rejected", "the token expired; connect again")
-            data = {"grant_type": "refresh_token", "refresh_token": stored["refresh_token"]}
-            if row.resource:
-                data["resource"] = row.resource
-            client = _Client(**json.loads(decrypt(row.client_ciphertext)))
-            try:
-                token = await self._token_request(row.token_endpoint, client, data, check)
-            except OAuthError as exc:
-                if exc.code == "token_rejected":
+            deadline = time.monotonic() + CLAIM_SECONDS
+            while True:
+                row = await self._row(user_id, server)  # another run may have refreshed it
+                if row is None or row.token_ciphertext is None or row.server_url != server_url:
+                    return None
+                stored = json.loads(decrypt(row.token_ciphertext))
+                if not _stale(row, min_valid):
+                    return stored["access_token"]
+                if not stored.get("refresh_token"):
                     await self._drop_token(row.id)
-                raise
-            async with self.sessionmaker() as db:
-                fresh = await db.get(McpOAuthToken, row.id)
-                if fresh is not None:
-                    fresh.token_ciphertext = _seal(token, stored.get("refresh_token"))
-                    fresh.expires_at = _expiry(token)
-                    if token.scope:
-                        fresh.scope = token.scope
-                    await db.commit()
-            return token.access_token
+                    raise OAuthError("token_rejected", "the token expired; connect again")
+                if await self._claim(row.id):
+                    break
+                if time.monotonic() > deadline:
+                    raise OAuthError(
+                        "token_unavailable", "another worker is still refreshing this token"
+                    )
+                await asyncio.sleep(CLAIM_POLL)
+            try:
+                return await self._refresh(row, stored, check)
+            finally:
+                await self._unclaim(row.id)
+
+    async def _refresh(self, row: McpOAuthToken, stored: dict[str, Any], check: bool) -> str:
+        data = {"grant_type": "refresh_token", "refresh_token": stored["refresh_token"]}
+        if row.resource:
+            data["resource"] = row.resource
+        client = _Client(**json.loads(decrypt(row.client_ciphertext)))
+        try:
+            token = await self._token_request(row.token_endpoint, client, data, check)
+        except OAuthError as exc:
+            if exc.code == "token_rejected":
+                await self._drop_token(row.id)
+            raise
+        async with self.sessionmaker() as db:
+            fresh = await db.get(McpOAuthToken, row.id)
+            if fresh is not None:
+                fresh.token_ciphertext = _seal(token, stored.get("refresh_token"))
+                fresh.expires_at = _expiry(token)
+                if token.scope:
+                    fresh.scope = token.scope
+                await db.commit()
+        return token.access_token
+
+    async def _claim(self, row_id: UUID) -> bool:
+        """Claim the right to refresh this token, unless a live claim exists."""
+        now = _now()
+        async with self.sessionmaker() as db:
+            got = await db.scalar(
+                update(McpOAuthToken)
+                .where(
+                    McpOAuthToken.id == row_id,
+                    or_(
+                        McpOAuthToken.refreshing_until.is_(None),
+                        McpOAuthToken.refreshing_until < now,
+                    ),
+                )
+                .values(refreshing_until=now + timedelta(seconds=CLAIM_SECONDS))
+                .returning(McpOAuthToken.id)
+            )
+            await db.commit()
+        return got is not None
+
+    async def _unclaim(self, row_id: UUID) -> None:
+        async with self.sessionmaker() as db:
+            await db.execute(
+                update(McpOAuthToken)
+                .where(McpOAuthToken.id == row_id)
+                .values(refreshing_until=None)
+            )
+            await db.commit()
 
     async def _row(self, user_id: UUID, server: str) -> McpOAuthToken | None:
         async with self.sessionmaker() as db:

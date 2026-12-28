@@ -16,6 +16,7 @@ from langgraph.types import Command
 
 from harness.agent.events import Event, classify_error, error_event
 from harness.agent.graph import AgentContext
+from harness.agent.leases import RunLeases
 from harness.identity import Identity
 from harness.llm import ModelChoices
 from harness.policy import PolicyGate
@@ -112,8 +113,10 @@ class AgentRuntime:
         skills: SkillSource | None = None,
         models: ModelChoices | None = None,
         keys: KeySource | None = None,
+        leases: RunLeases | None = None,
     ):
         self.skills = skills
+        self.leases = leases
         self.models = models
         self.keys = keys
         self.graph = graph
@@ -121,8 +124,8 @@ class AgentRuntime:
         self.tools = tools
         self.max_steps = max_steps
         # One run per session at a time: two runs on one thread would read the same
-        # checkpoint and lose or fork messages. Locks vanish once no run holds them.
-        # In-process only, so with several workers, route a session to one worker.
+        # checkpoint and lose or fork messages. The lock covers this worker; `leases`
+        # (agent/leases.py) covers every worker. Locks vanish once no run holds them.
         self._locks: weakref.WeakValueDictionary[UUID, asyncio.Lock] = weakref.WeakValueDictionary()
 
     async def _context(
@@ -163,9 +166,12 @@ class AgentRuntime:
         state = await self.graph.aget_state(self._config(session_id))
         return [i.value for i in state.interrupts]
 
-    def is_running(self, session_id: UUID) -> bool:
+    async def is_running(self, session_id: UUID) -> bool:
+        """A run is going on this session, on this worker or (with leases) any."""
         lock = self._locks.get(session_id)
-        return lock is not None and lock.locked()
+        if lock is not None and lock.locked():
+            return True
+        return await self.leases.held(session_id) if self.leases else False
 
     async def history(
         self, session_id: UUID, *, turns: int | None = None, before: str | None = None
@@ -204,7 +210,8 @@ class AgentRuntime:
         pending = [i.value for i in state.interrupts]
         if before is None:
             items.extend(Event("approval_required", p) for p in pending)
-        status = "running" if self.is_running(session_id) else "paused" if pending else "idle"
+        running = await self.is_running(session_id)
+        status = "running" if running else "paused" if pending else "idle"
         return HistoryPage(
             status=status,
             items=items,
@@ -219,14 +226,21 @@ class AgentRuntime:
         if lock.locked():
             raise SessionBusy(str(session_id))
         async with lock:
-            # Checked under the lock, so a concurrent run can't change the answer.
-            pending = await self.pending_approval(session_id)
-            if pending and not resuming:
-                # A new message now would leave the paused tool calls unanswered.
-                raise ApprovalPending(pending)
-            if resuming and not pending:
-                raise NothingPending(str(session_id))
-            yield
+            lease = await self.leases.acquire(session_id) if self.leases else None
+            if self.leases and lease is None:
+                raise SessionBusy(str(session_id))  # running on another worker
+            try:
+                # Checked under the lock, so a concurrent run can't change the answer.
+                pending = await self.pending_approval(session_id)
+                if pending and not resuming:
+                    # A new message now would leave the paused tool calls unanswered.
+                    raise ApprovalPending(pending)
+                if resuming and not pending:
+                    raise NothingPending(str(session_id))
+                yield
+            finally:
+                if lease is not None:
+                    await lease.release()
 
     async def _run(
         self,

@@ -83,6 +83,21 @@ class AuthToken(Base):
     created_at: Mapped[datetime] = _created()
 
 
+class SessionRun(Base):
+    """Which worker is running a session (agent/leases.py). A lease: the holder renews
+    `expires_at` while its run lives, so a worker that dies frees the session within
+    the lease's TTL. `cancel_requested` asks the holder to stop the run."""
+
+    __tablename__ = "session_runs"
+
+    # No foreign key: a lease outlives nothing, and runs only need the id.
+    session_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    holder: Mapped[str] = mapped_column(String(80))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cancel_requested: Mapped[bool] = mapped_column(server_default=text("false"))
+    started_at: Mapped[datetime] = _created()
+
+
 class LoginFailure(Base):
     """A failed sign-in, kept for LoginLimitsConfig.window_seconds (harness/logins.py).
     `username` is as typed, lowercased, whether or not such a user exists."""
@@ -187,6 +202,9 @@ class McpOAuthToken(Base):
     resource: Mapped[str | None] = mapped_column(Text)
     scope: Mapped[str | None] = mapped_column(Text)
     client_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)  # client_id, secret, method
+    # A worker refreshing the token claims it until then, so workers don't refresh at
+    # once (with rotating refresh tokens, the loser's refresh token is already spent).
+    refreshing_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     token_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)  # access, refresh
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created()

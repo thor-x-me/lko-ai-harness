@@ -524,6 +524,13 @@ async def reconnect(
     finished more than a few minutes ago (use GET /messages) or was never streamed."""
     run = h.runs.get(session.id)
     if run is None:
+        if h.runtime is not None and await h.runtime.is_running(session.id):
+            # Event buffers live in the worker running the run.
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "the run is on another worker; follow its saved steps with "
+                "GET /sessions/{id}/messages, or route this session to one worker",
+            )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
     if after is None:
         run_id, _, seq = (last_event_id or "").partition(":")
@@ -534,11 +541,16 @@ async def reconnect(
 @app.post("/sessions/{session_id}/cancel", status_code=204)
 async def cancel_run(
     session: AgentSession = Depends(own_session), h: Harness = Depends(harness)
-) -> None:
+) -> Response:
     """Stop the session's streamed run. Its stream ends with `error` code `cancelled`;
-    tool calls it had started get an error result, and the session stays usable."""
-    if not await h.runs.cancel(session.id):
-        raise HTTPException(status.HTTP_409_CONFLICT, "no streamed run is in progress")
+    tool calls it had started get an error result, and the session stays usable.
+    204: stopped. 202: the run is on another worker, which stops it within seconds."""
+    if await h.runs.cancel(session.id):
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    leases = h.runtime.leases if h.runtime else None
+    if leases is not None and await leases.request_cancel(session.id):
+        return Response(status_code=status.HTTP_202_ACCEPTED)
+    raise HTTPException(status.HTTP_409_CONFLICT, "no streamed run is in progress")
 
 
 @app.put("/credentials", status_code=204)

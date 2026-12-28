@@ -11,6 +11,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from harness.agent import AgentRuntime, build_graph
+from harness.agent.leases import RunLeases
 from harness.agent.runs import RunManager
 from harness.config import get_config, get_settings
 from harness.db import SessionLocal
@@ -64,6 +65,9 @@ async def build_harness() -> AsyncIterator[Harness]:
     models = ModelChoices(cfg.models)
     keys = UserKeys(cfg.models, SessionLocal)
     skills = SkillStore(cfg.skills, SessionLocal)
+    leases = RunLeases(SessionLocal)  # one run per session across workers
+    runs = RunManager()
+    leases.on_cancel = runs.cancel  # a cancel asked on another worker, or a lost lease
 
     async with open_checkpointer() as checkpointer:
         graph = build_graph(
@@ -83,6 +87,7 @@ async def build_harness() -> AsyncIterator[Harness]:
                 skills=skills,
                 models=models,
                 keys=keys,
+                leases=leases,
             ),
             registry=registry,
             gate=gate,
@@ -91,4 +96,5 @@ async def build_harness() -> AsyncIterator[Harness]:
             models=models,
             keys=keys,
             router=router,
+            runs=runs,
         )
