@@ -23,6 +23,7 @@ from harness.storage import AgentSession, AuditLog, Credential, User, UserMcpSer
 from harness.tools import ToolRegistry
 from harness.tools import mcp as mcp_mod
 from harness.tools.mcp import McpTools, check_url, fill_credentials, parse_catalog
+from harness.tools.netguard import public_http_client
 from harness.tools.registry import register
 from tests.test_agent import ScriptedRouter, call
 
@@ -259,6 +260,8 @@ async def test_users_own_servers_are_private_cached_and_filtered(user, loads):
                 "transport": "streamable_http",
                 "url": PUBLIC_URL,
                 "headers": {"Authorization": "Bearer n"},
+                # Connections check each address they connect to (DNS rebinding).
+                "httpx_client_factory": public_http_client,
             },
         )
     ]

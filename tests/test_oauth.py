@@ -1,5 +1,6 @@
 """OAuth for MCP servers, against a fake MCP server and authorization server."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -28,6 +29,7 @@ from harness.policy import PolicyGate
 from harness.security import hash_password
 from harness.storage import LoginFailure, McpOAuthPending, McpOAuthToken, User
 from harness.tools import ToolRegistry
+from harness.tools import mcp as mcp_mod
 from harness.tools.mcp import McpTools, check_url, parse_catalog
 from harness.tools.oauth import McpOAuth, OAuthError, PresetClient
 from tests.test_mcp import loads  # noqa: F401  (fixture)
@@ -51,6 +53,8 @@ class FakeProvider:
         self.refresh_tokens = {"rt-1"}
         self.refresh_fails = False
         self.issued = 0
+        self.revoked: set[str] = set()  # access tokens the MCP server now refuses
+        self.mcp_calls: list[str] = []  # the Authorization header of each MCP request
 
     def approve(self, authorization_url: str) -> tuple[str, str]:
         """The user approves in the browser: returns (state, code) for the callback."""
@@ -62,7 +66,9 @@ class FakeProvider:
     def handle(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == MCP_URL and request.method == "POST":
-            if request.headers.get("authorization", "").startswith("Bearer at-"):
+            auth = request.headers.get("authorization", "")
+            self.mcp_calls.append(auth)
+            if auth.startswith("Bearer at-") and auth.removeprefix("Bearer ") not in self.revoked:
                 return httpx.Response(200, json={"jsonrpc": "2.0", "id": 0, "result": {}})
             return httpx.Response(
                 401,
@@ -359,13 +365,51 @@ async def test_runs_send_the_bearer_token_once_connected(provider, owner, loads)
     await connect(oauth, provider, owner.id)
     mcp.forget(owner.id, "gh")
     ((name, conn, user_added),) = await mcp.connections_for(owner.id, own_servers=False)
-    assert (name, user_added, conn["headers"]) == ("gh", False, {"Authorization": "Bearer at-1"})
+    assert (name, user_added, conn["headers"]) == ("gh", False, {})
     assert mcp.last_error(owner.id, "gh") is None
+    assert (await call_mcp(provider, conn)).status_code == 200
+    assert provider.mcp_calls[-1] == "Bearer at-1"
 
-    # A token close to running out is refreshed before the tool cache would outlive it.
+    # The token is fetched per request, so one refreshed meanwhile is used at once,
+    # even by a connection (and its cached tools) made before.
     await _expire_soon(owner.id)
+    assert (await call_mcp(provider, conn)).status_code == 200
+    assert provider.mcp_calls[-1] == "Bearer at-2"
+    # The cache key doesn't change with the token: tools aren't reloaded each refresh.
+    ((_, again, _),) = await mcp.connections_for(owner.id, own_servers=False)
+    assert mcp_mod._fingerprint(again) == mcp_mod._fingerprint(conn)
+
+
+async def call_mcp(provider, conn):
+    """One MCP request the way a tool call makes it: through the connection's auth."""
+    transport = httpx.MockTransport(provider.handle)
+    async with httpx.AsyncClient(transport=transport, auth=conn["auth"]) as client:
+        return await client.post(MCP_URL, json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+
+
+async def test_a_refused_token_is_refreshed_once_and_the_request_retried(provider, owner):
+    oauth = make_oauth(provider)
+    mcp = McpTools(ToolRegistry(), oauth_cfg(), SessionLocal, oauth=oauth)
+    await connect(oauth, provider, owner.id)
     ((_, conn, _),) = await mcp.connections_for(owner.id, own_servers=False)
-    assert conn["headers"]["Authorization"] == "Bearer at-2"
+    refreshes = len(provider.token_requests)
+
+    provider.revoked.add("at-1")  # the server stops accepting it before it expires
+    results = await asyncio.gather(*(call_mcp(provider, conn) for _ in range(5)))
+    assert [r.status_code for r in results] == [200] * 5
+    assert len(provider.token_requests) == refreshes + 1  # one refresh for all five
+    assert provider.mcp_calls[-1] == "Bearer at-2"
+
+
+async def test_a_refused_token_that_cannot_be_refreshed_stays_a_401(provider, owner):
+    oauth = make_oauth(provider)
+    mcp = McpTools(ToolRegistry(), oauth_cfg(), SessionLocal, oauth=oauth)
+    await connect(oauth, provider, owner.id)
+    ((_, conn, _),) = await mcp.connections_for(owner.id, own_servers=False)
+    provider.revoked.add("at-1")
+    provider.refresh_fails = True
+    assert (await call_mcp(provider, conn)).status_code == 401
+    assert await oauth.access_token(owner.id, "gh", MCP_URL) is None  # connect again
 
 
 async def launch(client, provider, launch_url):

@@ -59,6 +59,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from harness.config import McpOAuthConfig
 from harness.security import decrypt, encrypt, hash_token
 from harness.storage import McpOAuthPending, McpOAuthToken
+from harness.tools.netguard import public_only_transport
 
 log = logging.getLogger(__name__)
 
@@ -175,6 +176,7 @@ class McpOAuth:
         base_url: str,
         check_url: Callable[[str], Any],
         http: Callable[[], httpx.AsyncClient] | None = None,
+        allow_private: bool = False,
     ):
         """base_url: where browsers reach this server (Settings.public_base_url).
         check_url: async callable that raises ValueError for a URL a user-added server
@@ -185,10 +187,22 @@ class McpOAuth:
         self.base_url = base_url.rstrip("/")
         self.redirect_uri = f"{self.base_url}/oauth/callback"
         self._check_url = check_url
-        self._http = http or (
-            lambda: httpx.AsyncClient(timeout=HTTP_TIMEOUT, follow_redirects=False)
-        )
+        self._http_factory = http
+        self.allow_private = allow_private
         self._locks: dict[tuple[UUID, str], asyncio.Lock] = {}
+
+    def _http(self, check: bool = False) -> httpx.AsyncClient:
+        """For a user-added server (check=True), connections can only reach public
+        addresses, checked as each is made (netguard), not just when a URL is seen."""
+        if self._http_factory is not None:
+            return self._http_factory()
+        guarded = check and not self.allow_private
+        return httpx.AsyncClient(
+            timeout=HTTP_TIMEOUT,
+            follow_redirects=False,
+            transport=public_only_transport() if guarded else None,
+            trust_env=not guarded,
+        )
 
     # --- step 1 -----------------------------------------------------------------
 
@@ -202,7 +216,7 @@ class McpOAuth:
         check: bool = False,
     ) -> Started:
         """Discover, register if needed, and keep the flow pending until the callback."""
-        async with self._http() as http:
+        async with self._http(check) as http:
             www_url, www_scope = await self._challenge(http, server_url, check)
             prm = await self._resource_metadata(http, www_url, server_url, check)
             resource = resource_url_from_server_url(server_url)
@@ -524,7 +538,7 @@ class McpOAuth:
             data = {**data, "client_id": client.client_id}
             if client.auth_method == "client_secret_post" and client.client_secret:
                 data["client_secret"] = client.client_secret
-        async with self._http() as http:
+        async with self._http(check) as http:
             try:
                 response = await http.post(endpoint, data=data, headers=headers)
             except httpx.HTTPError as exc:
@@ -550,16 +564,26 @@ class McpOAuth:
         *,
         check: bool = False,
         min_valid: float = REFRESH_MARGIN,
+        rejected: str | None = None,
     ) -> str | None:
         """A bearer token for this server, valid for at least `min_valid` seconds when
         its expiry is known. None if the user isn't connected (or the server's URL
         changed since). Raises OAuthError when a refresh fails: "token_rejected" means
-        the user must connect again, and the stored token is dropped."""
+        the user must connect again, and the stored token is dropped.
+
+        rejected: a token the server just refused (401). It is refreshed even if it
+        hasn't expired, unless the stored token is already a newer one, so many
+        requests refused at once refresh only once."""
+
+        def usable(row: McpOAuthToken, token: str) -> bool:
+            return not _stale(row, min_valid) and token != rejected
+
         row = await self._row(user_id, server)
         if row is None or row.token_ciphertext is None or row.server_url != server_url:
             return None
-        if not _stale(row, min_valid):
-            return json.loads(decrypt(row.token_ciphertext))["access_token"]
+        current = json.loads(decrypt(row.token_ciphertext))["access_token"]
+        if usable(row, current):
+            return current
         # The lock stops this worker's runs from refreshing together; the claim on the
         # row (refreshing_until) stops other workers'. A run that loses waits for the
         # winner's new token instead of spending the refresh token a second time.
@@ -571,7 +595,7 @@ class McpOAuth:
                 if row is None or row.token_ciphertext is None or row.server_url != server_url:
                     return None
                 stored = json.loads(decrypt(row.token_ciphertext))
-                if not _stale(row, min_valid):
+                if usable(row, stored["access_token"]):
                     return stored["access_token"]
                 if not stored.get("refresh_token"):
                     await self._drop_token(row.id)
@@ -676,6 +700,44 @@ class McpOAuth:
                 McpOAuthPending.user_id == user_id, McpOAuthPending.server == server
             )
         )
+
+
+class BearerAuth(httpx.Auth):
+    """Sends the user's current token with every request to an MCP server, and on a
+    401 refreshes it once and retries. Tools keep their connection for as long as
+    they are cached, and a run can outlast a token: this way neither matters."""
+
+    requires_request_body = True  # read the body first, so the retry can resend it
+
+    def __init__(self, oauth: McpOAuth, user_id: UUID, server: str, url: str, check: bool):
+        self.oauth = oauth
+        self.user_id = user_id
+        self.server = server
+        self.url = url
+        self.check = check
+
+    async def _token(self, rejected: str | None = None) -> str | None:
+        try:
+            return await self.oauth.access_token(
+                self.user_id, self.server, self.url, check=self.check, rejected=rejected
+            )
+        except OAuthError as exc:
+            log.warning("OAuth token for %s unavailable: %s", self.server, exc)
+            return None
+
+    async def async_auth_flow(self, request: httpx.Request):  # type: ignore[override]
+        token = await self._token()
+        if token:
+            request.headers["Authorization"] = f"Bearer {token}"
+        response = yield request
+        if response.status_code == 401 and token:
+            fresh = await self._token(rejected=token)
+            if fresh and fresh != token:
+                request.headers["Authorization"] = f"Bearer {fresh}"
+                yield request
+
+    def sync_auth_flow(self, request: httpx.Request):  # type: ignore[override]
+        raise RuntimeError("BearerAuth works with async clients only")
 
 
 def _seal(token: OAuthToken, old_refresh: str | None) -> bytes:

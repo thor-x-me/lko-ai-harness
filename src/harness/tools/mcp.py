@@ -20,8 +20,9 @@ connection, plus optional `title` and `description` for listing. Two kinds:
 
 Custom (`user_mcp_servers` table): remote servers (streamable_http/sse) a user
 added; only that user's runs see them. URLs must resolve to public addresses
-unless `custom_mcp_servers.allow_private_networks` is on. They authenticate with
-static headers, or with OAuth (`auth = "oauth"`).
+unless `custom_mcp_servers.allow_private_networks` is on, and their connections go
+through tools/netguard.py, which checks the address each connection is made to.
+They authenticate with static headers, or with OAuth (`auth = "oauth"`).
 
 A server that needs OAuth but has no usable token is left out of the run, and
 `last_error` says to connect it.
@@ -35,12 +36,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import ipaddress
 import json
 import logging
 import os
 import re
-import socket
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -54,7 +53,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from harness.config import HarnessConfig, get_settings
 from harness.security import decrypt
 from harness.storage import Credential, UserMcpServer
-from harness.tools.oauth import REFRESH_MARGIN, McpOAuth, OAuthError, PresetClient
+from harness.tools.netguard import public_addresses, public_http_client
+from harness.tools.oauth import BearerAuth, McpOAuth, OAuthError, PresetClient
 from harness.tools.registry import RegisteredTool, ToolRegistry, register
 
 log = logging.getLogger(__name__)
@@ -66,9 +66,8 @@ SERVER_NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 LOAD_TIMEOUT = 15.0
 CACHE_TTL = 300.0
 ERROR_TTL = 30.0
-# A cached tool keeps the token it was loaded with, so a token handed to a run must
-# outlive the cache entry.
-TOKEN_MIN_VALID = CACHE_TTL + REFRESH_MARGIN
+# Connection keys that aren't part of what a connection is: objects, not settings.
+NOT_FINGERPRINTED = ("auth", "httpx_client_factory")
 
 
 @dataclass(frozen=True)
@@ -116,11 +115,12 @@ def parse_catalog(servers: dict[str, dict[str, Any]]) -> dict[str, CatalogEntry]
     return catalog
 
 
-def with_bearer(connection: dict[str, Any], token: str) -> dict[str, Any]:
+def with_auth(connection: dict[str, Any], auth: Any) -> dict[str, Any]:
+    """The connection with `auth` (an httpx.Auth) in place of any Authorization header."""
     headers = {
         k: v for k, v in (connection.get("headers") or {}).items() if k.lower() != "authorization"
     }
-    return {**connection, "headers": {**headers, "Authorization": f"Bearer {token}"}}
+    return {**connection, "headers": headers, "auth": auth}
 
 
 def fill_credentials(value: Any, creds: dict[str, str]) -> Any:
@@ -141,16 +141,9 @@ async def check_url(url: str, *, allow_private: bool) -> None:
     if allow_private:
         return
     port = parts.port or (443 if parts.scheme == "https" else 80)
-    try:
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            parts.hostname, port, type=socket.SOCK_STREAM
-        )
-    except socket.gaierror as exc:
-        raise ValueError(f"cannot resolve {parts.hostname}") from exc
-    for *_, sockaddr in infos:
-        ip = ipaddress.ip_address(str(sockaddr[0]).split("%")[0])
-        if not ip.is_global or ip.is_multicast:
-            raise ValueError(f"{parts.hostname} resolves to a non-public address ({ip})")
+    # A clear error up front. Connections are checked again as they are made
+    # (netguard), since the name may resolve differently by then.
+    await public_addresses(parts.hostname, port)
 
 
 async def load_server_tools(name: str, connection: dict[str, Any]) -> list[BaseTool]:
@@ -170,7 +163,8 @@ def custom_connection(row: UserMcpServer) -> dict[str, Any]:
 
 
 def _fingerprint(connection: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(connection, sort_keys=True, default=str).encode()).hexdigest()
+    settings = {k: v for k, v in connection.items() if k not in NOT_FINGERPRINTED}
+    return hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()
 
 
 @dataclass
@@ -201,6 +195,7 @@ class McpTools:
             sessionmaker,
             base_url=get_settings().public_base_url,
             check_url=self.check_user_url,
+            allow_private=cfg.custom_mcp_servers.allow_private_networks,
         )
         if ignored := self.ignored_env_credentials():
             log.warning(
@@ -314,10 +309,12 @@ class McpTools:
     async def authorize(
         self, user_id: UUID, name: str, connection: dict[str, Any], user_added: bool
     ) -> dict[str, Any] | None:
-        """The connection with the user's bearer token, or None (reason in last_error)."""
+        """The connection, sending the user's OAuth token with each request (refreshed
+        when the server refuses it), or None if they have no usable token (reason in
+        last_error)."""
         try:
             token = await self.oauth.access_token(
-                user_id, name, connection["url"], check=user_added, min_valid=TOKEN_MIN_VALID
+                user_id, name, connection["url"], check=user_added
             )
         except OAuthError as exc:
             log.warning("OAuth token for %s unavailable for user %s: %s", name, user_id, exc)
@@ -327,7 +324,9 @@ class McpTools:
             self._auth_errors[(user_id, name)] = "not connected: authorize access with OAuth"
             return None
         self._auth_errors.pop((user_id, name), None)
-        return with_bearer(connection, token)
+        return with_auth(
+            connection, BearerAuth(self.oauth, user_id, name, connection["url"], user_added)
+        )
 
     async def tools_for(self, user_id: UUID, *, own_servers: bool) -> list[RegisteredTool]:
         conns = await self.connections_for(user_id, own_servers=own_servers)
@@ -343,11 +342,11 @@ class McpTools:
         self, name: str, connection: dict[str, Any], *, user_added: bool
     ) -> list[RegisteredTool]:
         """Connect and list tools; raises on failure. Used to test a server before saving it."""
-        if user_added:
-            await check_url(
-                connection["url"],
-                allow_private=self.cfg.custom_mcp_servers.allow_private_networks,
-            )
+        if user_added and not self.cfg.custom_mcp_servers.allow_private_networks:
+            await check_url(connection["url"], allow_private=False)
+            # Every connection, now and for each tool call, checks the address it
+            # connects to: the name could resolve elsewhere later (DNS rebinding).
+            connection = {**connection, "httpx_client_factory": public_http_client}
         tools = await load_server_tools(name, connection)
         return [register(name, t, user_added=user_added) for t in tools]
 

@@ -77,6 +77,12 @@ Run the tests with `uv run pytest` (needs the database running).
   `pending_approval`; resume with `POST /sessions/{id}/approval {"approved": true}`. Several
   risky calls in one turn are asked one at a time. While a session is paused, new messages get
   a 409 that lists what is pending.
+- `POST /sessions/{id}/messages` and `/approval` answer when the run finishes or pauses:
+  `{reply, pending_approval, model}`. They run like streamed runs underneath, so the run goes
+  on if the request drops, and `GET /events` and `POST /cancel` work on it. A failed run is
+  `{detail, code, retryable}`, with the `error` event's codes, as 429 (`rate_limited`), 502
+  (`provider_auth`, `provider_error`), 503 (`provider_unavailable`), 504 (`timeout`), 422
+  (`step_limit`), 409 (`cancelled`) or 500 (`internal`).
 - Streaming: `POST /sessions/{id}/messages/stream` and `POST /sessions/{id}/approval/stream`
   take the same bodies and return server-sent events:
 
@@ -161,7 +167,10 @@ Run the tests with `uv run pytest` (needs the database running).
     and token endpoints) must be public, like the server's own.
   - `GET`/`PATCH`/`DELETE /mcp/servers[/{name}]` manage your servers.
   - Rules for user-added servers live under `custom_mcp_servers`: no stdio, public URLs only by
-    default, optional approval for every call, and a per-user limit.
+    default, optional approval for every call, and a per-user limit. "Public only" is checked
+    on every connection, against the address it actually connects to, so a name that later
+    resolves to an internal address (DNS rebinding) is refused. Proxy variables are ignored
+    for these connections.
   - With `access_control` on, only admins and users with `can_add_mcp_servers` may add servers
     or use the ones they added. Admins set it with `PATCH /admin/users/{id}
     {"can_add_mcp_servers": true}`. Revoking it switches off servers the user already added,

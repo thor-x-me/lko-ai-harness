@@ -25,12 +25,11 @@ from harness.agent import (
     ApprovalPending,
     MissingApiKey,
     NothingPending,
-    RunResult,
     SessionBusy,
     StepLimitReached,
     UnknownCursor,
 )
-from harness.agent.events import classify_error
+from harness.agent.events import ERROR_CODES, classify_error
 from harness.agent.runs import Run
 from harness.api import oauth_pages
 from harness.api import schemas as s
@@ -169,12 +168,6 @@ async def own_session(
     # now instead of holding it (in an open transaction) until the response is sent.
     await db.close()
     return row
-
-
-def _run_out(result: RunResult) -> s.RunOut:
-    return s.RunOut(
-        reply=result.reply, pending_approval=result.pending_approval, model=result.model
-    )
 
 
 def _check_model(h: Harness, model: str | None) -> None:
@@ -437,8 +430,14 @@ async def send_message(
     session: AgentSession = Depends(own_session),
     who: Identity = Depends(current_identity),
     rt: AgentRuntime = Depends(runtime),
+    h: Harness = Depends(harness),
 ) -> s.RunOut:
-    return _run_out(await rt.send(who, session.id, body.text, model=session.model))
+    """Run the agent and answer when it finishes or pauses. The run goes in the
+    background like a streamed one, so GET /events and POST /cancel work on it, and it
+    keeps going if this request is dropped. A failed run is an error with
+    `{detail, code, retryable}` (codes as for the `error` event)."""
+    events = rt.stream(who, session.id, body.text, model=session.model)
+    return await _wait(await h.runs.start(session.id, events))
 
 
 @app.post("/sessions/{session_id}/approval", response_model=s.RunOut)
@@ -447,8 +446,56 @@ async def approve(
     session: AgentSession = Depends(own_session),
     who: Identity = Depends(current_identity),
     rt: AgentRuntime = Depends(runtime),
+    h: Harness = Depends(harness),
 ) -> s.RunOut:
-    return _run_out(await rt.resume(who, session.id, body.approved, model=session.model))
+    """Answer the approval the session is paused on, then like POST /messages."""
+    events = rt.stream_resume(who, session.id, body.approved, model=session.model)
+    return await _wait(await h.runs.start(session.id, events))
+
+
+# HTTP status for a failed run, by `error` event code.
+RUN_ERROR_STATUS = {
+    "step_limit": status.HTTP_422_UNPROCESSABLE_CONTENT,
+    "cancelled": status.HTTP_409_CONFLICT,
+    "provider_auth": status.HTTP_502_BAD_GATEWAY,
+    "rate_limited": status.HTTP_429_TOO_MANY_REQUESTS,
+    "provider_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
+    "provider_error": status.HTTP_502_BAD_GATEWAY,
+    "timeout": status.HTTP_504_GATEWAY_TIMEOUT,
+}
+
+
+class RunFailed(Exception):
+    def __init__(self, error: dict[str, Any]):
+        super().__init__(error.get("message", ""))
+        self.error = error
+
+
+@app.exception_handler(RunFailed)
+async def run_failed(_: Request, exc: RunFailed) -> JSONResponse:
+    code = exc.error.get("code", "internal")
+    return JSONResponse(
+        {"detail": exc.error.get("message"), "code": code, "retryable": exc.error.get("retryable")},
+        status_code=RUN_ERROR_STATUS.get(code, status.HTTP_500_INTERNAL_SERVER_ERROR),
+    )
+
+
+async def _wait(run: Run) -> s.RunOut:
+    """Follow a run to its end: its result, or RunFailed."""
+    pending: list[dict[str, Any]] = []
+    async for item in run.subscribe():
+        if item is None:
+            continue
+        _, event = item
+        if event.type == "approval_required":
+            pending.append(event.data)
+        elif event.type == "error":
+            raise RunFailed(event.data)
+        elif event.type == "done":
+            return s.RunOut(
+                reply=event.data["reply"], pending_approval=pending, model=event.data["model"]
+            )
+    raise RunFailed({"code": "internal", "message": ERROR_CODES["internal"]})
 
 
 # --- Streaming -----------------------------------------------------------------

@@ -14,7 +14,7 @@ from harness.api.app import app
 from harness.bootstrap import Harness
 from harness.db import SessionLocal
 from harness.storage import AgentSession, AuditLog, Usage
-from tests.test_streaming import SLOW, Turn, make_runtime, parse_sse
+from tests.test_streaming import SLOW, RateLimited, Turn, make_runtime, parse_sse
 
 # --- RunManager -------------------------------------------------------------------
 
@@ -265,3 +265,56 @@ async def test_cancel_stops_the_run_and_the_session_stays_usable(client):
 
     r = await client.post(f"/sessions/{sid}/messages/stream", json={"text": "try again"})
     assert parse_sse(r.text)[-1][1]["reply"] == "Fresh start. "
+
+
+# --- the non-streaming endpoints run the same way ---------------------------------
+
+
+async def test_blocking_run_failures_carry_a_code(client):
+    client.install([Turn(error=RateLimited("slow down"))])
+    sid = await client.new_session()
+    r = await client.post(f"/sessions/{sid}/messages", json={"text": "hi"})
+    assert r.status_code == 429
+    body = r.json()
+    assert body["code"] == "rate_limited" and body["retryable"] is True
+    assert "slow down" in body["detail"]
+
+
+async def test_blocking_step_limit_is_a_422_with_a_code(client):
+    look = {"name": "github__get_repo", "args": {"repo": "a/b"}}
+    rt, reg, gate, mcp = make_runtime([Turn(calls=[look]), Turn(calls=[look])], max_steps=1)
+    app.state.harness = Harness(runtime=rt, registry=reg, gate=gate, mcp=mcp)
+    sid = await client.new_session()
+    r = await client.post(f"/sessions/{sid}/messages", json={"text": "loop"})
+    assert r.status_code == 422 and r.json()["code"] == "step_limit"
+
+
+async def test_blocking_run_answers_with_reply_and_pending_approval(client):
+    merge = {"name": "github__merge_pull_request", "args": {"repo": "a/b", "number": 7}}
+    client.install([Turn(text="Merging.", calls=[merge]), Turn(text="Done.")])
+    sid = await client.new_session()
+    r = await client.post(f"/sessions/{sid}/messages", json={"text": "merge"})
+    assert r.status_code == 200
+    assert r.json()["pending_approval"][0]["tool"] == "github.merge_pull_request"
+    r = await client.post(f"/sessions/{sid}/approval", json={"approved": True})
+    assert r.json() == {"reply": "Done. ", "pending_approval": [], "model": None}
+
+
+async def test_blocking_run_can_be_cancelled_and_reconnected_to(client):
+    SLOW.clear()
+    h = client.install([Turn(text="Checking.", calls=[SLOW_CALL]), Turn(text="Fine.")])
+    sid = await client.new_session()
+    blocking = asyncio.create_task(
+        client.post(f"/sessions/{sid}/messages", json={"text": "check a/b"})
+    )
+    await wait_until(lambda: (r := h.runs.get(uuid.UUID(sid))) and r.last_seq >= 3)
+
+    follower = asyncio.create_task(client.get(f"/sessions/{sid}/events"))
+    await asyncio.sleep(0.02)
+    assert (await client.post(f"/sessions/{sid}/cancel")).status_code == 204
+
+    r = await blocking
+    assert r.status_code == 409 and r.json()["code"] == "cancelled"
+    events = parse_sse((await follower).text)
+    assert events[0][0] == "run_started" and events[-1][1]["code"] == "cancelled"
+    SLOW.set()
