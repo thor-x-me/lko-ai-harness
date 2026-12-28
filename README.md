@@ -107,9 +107,12 @@ Run the tests with `uv run pytest` (needs the database running).
   one run at a time across all of them, through a lease in Postgres (`session_runs`) that its
   run renews every 10 s and that lapses 30 s after a worker dies. `POST /sessions/{id}/cancel`
   works from any worker: on the one running it, 204; on another, 202, and the run stops
-  within about 10 s. Event buffers stay in the worker running the run, so
-  `GET /sessions/{id}/events` on another worker answers 409 (follow `GET /messages` instead,
-  or route each session to one worker, e.g. by hashing the session id at the proxy).
+  within about 10 s. A streamed run's events are buffered in the worker running it, so
+  **route each session to one worker**: at the proxy, pick the upstream by hashing the
+  session id in the path (`/sessions/{id}/...`), e.g. nginx `hash $session_id consistent;`.
+  Then reconnects always reach the run's worker. A reconnect that lands elsewhere gets a 409.
+  The client can still call `GET /sessions/{id}/messages`, which has every finished step,
+  because the conversation is saved after each step.
 - `GET /sessions/{id}/messages` returns the conversation so far, so a client can rebuild a
   chat after a reload: `{session_id, title, status: idle|running|paused, pending_approval,
   items, before}`. Each item is `{type, data}` in the stream's shapes, whole instead of as
