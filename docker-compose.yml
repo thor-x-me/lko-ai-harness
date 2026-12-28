@@ -1,3 +1,5 @@
+# docker compose up -d --build   -> the whole thing at http://localhost:8080/app/
+# docker compose up -d --wait db -> only Postgres, for running the API with uv (dev, tests)
 services:
   db:
     image: postgres:18
@@ -15,6 +17,40 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+
+  # The API. Applies migrations on start. Its port isn't published: browsers go through
+  # the frontend's nginx, which is the only client whose X-Forwarded-For it trusts.
+  backend:
+    build: .
+    env_file: .env  # SECRET_KEY, model keys, GOOGLE_CLIENT_ID/SECRET, ...
+    environment:
+      # These replace the .env values, which are for running on the host.
+      DATABASE_URL: postgresql://harness:harness@db:5432/harness
+      HARNESS_CONFIG: /srv/config/harness.yaml
+      # Where browsers reach the harness: OAuth and Google redirect back here.
+      PUBLIC_BASE_URL: ${HARNESS_PUBLIC_URL:-http://localhost:8080}
+      FRONTEND_URL: ${HARNESS_PUBLIC_URL:-http://localhost:8080}/app/
+    volumes:
+      - ./config:/srv/config:ro  # edit config/harness.yaml, then restart the backend
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # The web app at /app/, and a reverse proxy for everything else to the backend.
+  frontend:
+    build: ./frontend
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata:

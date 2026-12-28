@@ -24,7 +24,7 @@ Stack: Python 3.13, FastAPI, PostgreSQL 18, SQLAlchemy 2 (async) + Alembic, Lang
 ```bash
 uv sync                          # install
 cp .env.example .env             # then fill in SECRET_KEY, model keys, GITHUB_TOKEN
-docker compose up -d --wait      # Postgres 18 on localhost:5434
+docker compose up -d --wait db   # Postgres 18 on localhost:5434
 uv run alembic upgrade head      # app tables
 uv run uvicorn harness.api.app:app --reload   # http://127.0.0.1:8000/docs
 ```
@@ -33,6 +33,22 @@ Generate `SECRET_KEY` with
 `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
 
 Run the tests with `uv run pytest` (needs the database running).
+
+### Everything in Docker
+
+```bash
+cp .env.example .env              # SECRET_KEY, model keys; DATABASE_URL is set by compose
+docker compose up -d --build      # http://localhost:8080/app/ (API docs at /docs)
+```
+
+This starts Postgres, the API (it applies migrations first) and nginx, which serves the
+built web app at `/app/` and passes every other path to the API, so the browser sees one
+address. The API's own port isn't published. Set `HARNESS_PUBLIC_URL` (default
+`http://localhost:8080`) to the address browsers use, since OAuth and Google redirect
+there: Google's redirect URI is then `<HARNESS_PUBLIC_URL>/auth/google/callback`.
+`WEB_PORT` changes the published port. `config/` is mounted, so after editing
+`config/harness.yaml` run `docker compose restart backend`. Code changes need
+`docker compose up -d --build`.
 
 ### Web app
 
