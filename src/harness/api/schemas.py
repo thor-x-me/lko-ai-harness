@@ -123,7 +123,10 @@ class ToolOut(BaseModel):
 
 class UserIn(BaseModel):
     username: str
-    password: str
+    # At least one: a password, or an email that lets this person sign in with Google
+    # (when google_login is on). A user with no password can only use Google.
+    password: str | None = None
+    email: str | None = Field(default=None, max_length=254, pattern=r"^[^@\s]+@[^@\s]+$")
     is_admin: bool = False
     can_add_mcp_servers: bool = False
 
@@ -131,6 +134,8 @@ class UserIn(BaseModel):
 class UserPatch(BaseModel):
     is_admin: bool | None = None
     can_add_mcp_servers: bool | None = None
+    # Lets an existing account sign in with Google; "" removes it (and the link).
+    email: str | None = Field(default=None, max_length=254, pattern=r"^$|^[^@\s]+@[^@\s]+$")
 
 
 class UserOut(BaseModel):
@@ -138,6 +143,8 @@ class UserOut(BaseModel):
     username: str
     is_admin: bool
     can_add_mcp_servers: bool  # the stored flag; see MeOut for what it means right now
+    email: str | None = None
+    google_linked: bool = False  # has signed in with Google
 
 
 class MeOut(BaseModel):

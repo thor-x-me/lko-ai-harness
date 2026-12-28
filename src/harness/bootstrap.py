@@ -13,8 +13,9 @@ from psycopg_pool import AsyncConnectionPool
 from harness.agent import AgentRuntime, build_graph
 from harness.agent.leases import RunLeases
 from harness.agent.runs import RunManager
-from harness.config import get_config, get_settings
+from harness.config import HarnessConfig, get_config, get_settings
 from harness.db import SessionLocal
+from harness.google_login import GoogleLogin
 from harness.keys import UserKeys
 from harness.llm import ModelChoices, ModelRouter
 from harness.policy import PolicyGate
@@ -34,6 +35,7 @@ class Harness:
     keys: UserKeys | None = None
     router: ModelRouter | None = None
     runs: RunManager = field(default_factory=RunManager)  # streamed runs, for reconnecting
+    google: GoogleLogin | None = None  # sign in with Google; None in tests
 
 
 @asynccontextmanager
@@ -49,6 +51,17 @@ async def open_checkpointer() -> AsyncIterator[AsyncPostgresSaver]:
         checkpointer = AsyncPostgresSaver(pool)  # type: ignore[arg-type]
         await checkpointer.setup()  # creates/upgrades LangGraph's own checkpoint tables
         yield checkpointer
+
+
+def google_login(cfg: HarnessConfig) -> GoogleLogin:
+    settings = get_settings()
+    return GoogleLogin(
+        cfg.google_login,
+        SessionLocal,
+        client_id=settings.google_client_id,
+        client_secret=settings.google_client_secret,
+        redirect_uri=settings.public_base_url.rstrip("/") + "/auth/google/callback",
+    )
 
 
 @asynccontextmanager
@@ -97,4 +110,5 @@ async def build_harness() -> AsyncIterator[Harness]:
             keys=keys,
             router=router,
             runs=runs,
+            google=google_login(cfg),
         )

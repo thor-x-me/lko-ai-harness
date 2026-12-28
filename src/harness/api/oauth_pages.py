@@ -7,7 +7,8 @@ a browser signed in as that user. Otherwise anyone could start a flow and get so
 else to approve it, connecting that person's account to theirs.
 
 The sign-in is a small form here, since the API's bearer tokens never reach a
-browser. It sets a cookie holding a BROWSER_SCOPE token, limited to /oauth and never
+browser, or Google when google_login is on (api/google_auth.py sets the same
+cookie). The cookie holds a BROWSER_SCOPE token, limited to /oauth and never
 accepted as API auth. The form is protected against login CSRF by a double-submit
 token: a hostile page can't sign a victim's browser in as the attacker, because it
 can neither read nor set the CSRF cookie.
@@ -21,7 +22,7 @@ from __future__ import annotations
 import html
 import math
 import secrets
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, quote, urlencode
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
@@ -92,9 +93,15 @@ def _message(title: str, message: str, status: int) -> HTMLResponse:
     return _page(title, f"<p>{html.escape(message)}</p><p>You can close this window.</p>", status)
 
 
-def _sign_in(h: Harness, server: str, note: str | None, status: int = 200) -> HTMLResponse:
+def _sign_in(
+    h: Harness, pending_id: UUID, server: str, note: str | None, status: int = 200
+) -> HTMLResponse:
     csrf = secrets.token_urlsafe(32)
     note_html = f'<p class="note">{html.escape(note)}</p>' if note else ""
+    google = ""
+    if h.google is not None and h.google.enabled:
+        next_path = quote(f"/oauth/start/{pending_id}", safe="")
+        google = f'<p><a href="/auth/google/start?next={next_path}">Sign in with Google</a></p>'
     body = (
         f"<p>Sign in to connect <b>{html.escape(server)}</b>. Use the account you asked to "
         f"connect it from.</p>{note_html}"
@@ -105,6 +112,7 @@ def _sign_in(h: Harness, server: str, note: str | None, status: int = 200) -> HT
         '<label for="p">Password</label>'
         '<input id="p" name="password" type="password" autocomplete="current-password" required>'
         "<button>Sign in and continue</button></form>"
+        f"{google}"
     )
     response = _page("Sign in", body, status)
     response.set_cookie(
@@ -137,7 +145,7 @@ async def launch(pending_id: UUID, request: Request, h: Harness = Depends(_harne
     if user == pending.user_id:
         return RedirectResponse(authorization_url, status_code=303)
     note = "This browser is signed in as a different account." if user else None
-    return _sign_in(h, pending.server, note)
+    return _sign_in(h, pending_id, pending.server, note)
 
 
 @router.post("/oauth/start/{pending_id}")
@@ -157,7 +165,7 @@ async def launch_sign_in(
     form = {k: v[0] for k, v in parse_qs(raw.decode(errors="replace")).items()}
     expected = request.cookies.get(CSRF_COOKIE, "")
     if not expected or not secrets.compare_digest(expected, form.get("csrf", "")):
-        return _sign_in(h, pending.server, "The form expired. Sign in again.", 400)
+        return _sign_in(h, pending_id, pending.server, "The form expired. Sign in again.", 400)
 
     async with SessionLocal() as db:
         try:
@@ -169,11 +177,13 @@ async def launch_sign_in(
                 client_ip(request),
             )
         except LoginThrottled as exc:
-            response = _sign_in(h, pending.server, f"Too many failed sign-ins. {_wait(exc)}", 429)
+            response = _sign_in(
+                h, pending_id, pending.server, f"Too many failed sign-ins. {_wait(exc)}", 429
+            )
             response.headers["Retry-After"] = str(exc.retry_after)
             return response
         if user is None:
-            return _sign_in(h, pending.server, "Wrong username or password.", 401)
+            return _sign_in(h, pending_id, pending.server, "Wrong username or password.", 401)
         if user.id != pending.user_id:
             return _message(
                 "Could not connect",
@@ -183,6 +193,12 @@ async def launch_sign_in(
         token = await issue_token(db, user.id, BROWSER_SCOPE)
 
     response = RedirectResponse(authorization_url, status_code=303)
+    set_browser_cookie(response, h, token)
+    return response
+
+
+def set_browser_cookie(response: Response, h: Harness, token: str) -> None:
+    """Sign this browser in for the OAuth pages (a BROWSER_SCOPE token)."""
     response.set_cookie(
         SESSION_COOKIE,
         token,
@@ -195,7 +211,6 @@ async def launch_sign_in(
         max_age=get_settings().session_ttl_hours * 3600,
     )
     response.delete_cookie(CSRF_COOKIE, path=COOKIE_PATH)
-    return response
 
 
 @router.get("/oauth/callback")

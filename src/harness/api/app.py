@@ -6,6 +6,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
@@ -31,11 +33,18 @@ from harness.agent import (
 )
 from harness.agent.events import ERROR_CODES, classify_error
 from harness.agent.runs import Run
-from harness.api import oauth_pages
+from harness.api import google_auth, oauth_pages
 from harness.api import schemas as s
 from harness.bootstrap import Harness, build_harness
 from harness.db import SessionLocal, get_db
-from harness.identity import Identity, current_identity, ensure_admin, issue_token
+from harness.identity import (
+    API_SCOPE,
+    Identity,
+    current_identity,
+    ensure_admin,
+    issue_token,
+    take_token,
+)
 from harness.keys import credential_name
 from harness.llm import provider_of
 from harness.logins import LoginThrottled, client_ip, sign_in
@@ -70,6 +79,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="GitHub Agent Harness", lifespan=lifespan)
 MAX_HISTORY_TURNS = 200
 app.include_router(oauth_pages.router)
+app.include_router(google_auth.router)
 
 
 @app.exception_handler(SessionBusy)
@@ -101,6 +111,7 @@ async def missing_api_key(_: Request, exc: MissingApiKey) -> JSONResponse:
         {
             "detail": f"{exc.provider} needs your own API key; add it with "
             f"PUT /me/keys/{exc.provider}, or pick another model",
+            "code": "missing_api_key",
             "provider": exc.provider,
         },
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -204,6 +215,16 @@ async def do_login(
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid username or password")
     return s.TokenOut(access_token=await issue_token(db, user.id))
+
+
+@app.post("/auth/logout", status_code=204)
+async def do_logout(authorization: str | None = Header(default=None)) -> Response:
+    """Revoke the bearer token this request carries. Always 204, so it says nothing
+    about whether the token was valid."""
+    if authorization and authorization.lower().startswith("bearer "):
+        async with SessionLocal() as db:
+            await take_token(db, authorization[7:].strip(), API_SCOPE)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @app.get("/tools", response_model=list[s.ToolOut])
@@ -938,6 +959,8 @@ def _user_out(user: User) -> s.UserOut:
         username=user.username,
         is_admin=user.is_admin,
         can_add_mcp_servers=user.can_add_mcp_servers,
+        email=user.email,
+        google_linked=user.google_sub is not None,
     )
 
 
@@ -1098,9 +1121,15 @@ async def delete_skill(
 
 @app.post("/admin/users", status_code=201, dependencies=[Depends(require_admin)])
 async def create_user(body: s.UserIn, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    if not body.password and not body.email:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "give a password, or an email for signing in with Google",
+        )
     user = User(
         username=body.username,
-        password_hash=hash_password(body.password),
+        password_hash=hash_password(body.password) if body.password else None,
+        email=body.email.lower() if body.email else None,
         is_admin=body.is_admin,
         can_add_mcp_servers=body.can_add_mcp_servers,
     )
@@ -1108,7 +1137,9 @@ async def create_user(body: s.UserIn, db: AsyncSession = Depends(get_db)) -> dic
     try:
         await db.commit()
     except IntegrityError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, f"{body.username} already exists") from exc
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"{body.username} or that email already exists"
+        ) from exc
     return {"id": str(user.id)}
 
 
@@ -1119,8 +1150,9 @@ async def update_user(
     who: Identity = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> s.UserOut:
-    """Change a user's admin flag or MCP-server permission. Takes effect on their next
-    request: revoking `can_add_mcp_servers` also switches off servers they added."""
+    """Change a user's admin flag, MCP-server permission or Google sign-in email. Takes
+    effect on their next request: revoking `can_add_mcp_servers` also switches off
+    servers they added."""
     user = await db.get(User, user_id)
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such user")
@@ -1130,7 +1162,14 @@ async def update_user(
         user.is_admin = body.is_admin
     if body.can_add_mcp_servers is not None:
         user.can_add_mcp_servers = body.can_add_mcp_servers
-    await db.commit()
+    if body.email is not None:
+        if body.email.lower() != (user.email or ""):
+            user.google_sub = None  # a new address must be linked again
+        user.email = body.email.lower() or None
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, "another user has that email") from exc
     return _user_out(user)
 
 
@@ -1172,3 +1211,13 @@ async def create_grant(body: s.GrantIn, db: AsyncSession = Depends(get_db)) -> d
     db.add(grant)
     await db.commit()
     return {"id": str(grant.id)}
+
+
+# --- Web app -------------------------------------------------------------------
+# The build of frontend/ (npm run build), when there is one. In development, run
+# `npm run dev` in frontend/ instead: it serves the app on :5173 and proxies the API.
+
+FRONTEND_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+
+if FRONTEND_DIST.is_dir():
+    app.mount("/app", StaticFiles(directory=FRONTEND_DIST, html=True), name="app")

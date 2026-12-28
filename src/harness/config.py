@@ -29,6 +29,13 @@ class Settings(BaseSettings):
     # Where this server is reached from a browser; OAuth providers redirect users to
     # <public_base_url>/oauth/callback after they approve access to an MCP server.
     public_base_url: str = "http://127.0.0.1:8000"
+    # Where the web app is (frontend/). Google sign-in sends the browser back there.
+    # None: the build this server serves, <public_base_url>/app/.
+    frontend_url: str | None = None
+    # Google sign-in (google_login in harness.yaml): an OAuth client of type "Web
+    # application", with <public_base_url>/auth/google/callback as a redirect URI.
+    google_client_id: str = ""
+    google_client_secret: str = ""
 
     @property
     def sqlalchemy_url(self) -> str:
@@ -105,6 +112,17 @@ class McpOAuthConfig(BaseModel):
     state_ttl_seconds: int = 600  # how long an authorization link stays valid
 
 
+class GoogleLoginConfig(BaseModel):
+    """Sign in with Google (multi_user only; harness/google_login.py)."""
+
+    enabled: bool = False
+    # Who may sign in for the first time, creating their account: Google Workspace
+    # domains (checked against the token's `hd`) and single addresses. Anyone else
+    # needs an account an admin made with their email (POST /admin/users).
+    allowed_domains: list[str] = Field(default_factory=list)
+    allowed_emails: list[str] = Field(default_factory=list)
+
+
 class LoginLimitsConfig(BaseModel):
     """Failed sign-ins allowed per window (POST /auth/login and the OAuth sign-in form).
     Past a limit, sign-in is refused with 429 until the oldest failure leaves the window."""
@@ -137,6 +155,7 @@ class HarnessConfig(BaseModel):
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     mcp_oauth: McpOAuthConfig = Field(default_factory=McpOAuthConfig)
     login_limits: LoginLimitsConfig = Field(default_factory=LoginLimitsConfig)
+    google_login: GoogleLoginConfig = Field(default_factory=GoogleLoginConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
 
 

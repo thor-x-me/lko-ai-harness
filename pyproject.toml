@@ -21,6 +21,7 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.3.0",
     "psycopg[binary,pool]>=3.3.11",
     "pydantic-settings>=2.16.4",
+    "pyjwt[crypto]>=2.10",
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.5",
     "sqlalchemy[asyncio]>=2.1.10",

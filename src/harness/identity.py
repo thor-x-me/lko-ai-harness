@@ -5,7 +5,8 @@ SWITCH 1 (multi_user):
   ON  -> callers send `Authorization: Bearer <token>` from POST /auth/login.
 
 Tokens have a scope: API_SCOPE for bearer tokens, BROWSER_SCOPE for the OAuth pages'
-cookie. Each is only accepted where its scope is.
+cookie, LOGIN_CODE_SCOPE for the one-time code a Google sign-in hands the web app.
+Each is only accepted where its scope is.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from functools import cache
 from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from harness.config import get_config, get_settings
@@ -27,6 +28,7 @@ from harness.storage import AuthToken, User
 
 API_SCOPE = "api"
 BROWSER_SCOPE = "browser"
+LOGIN_CODE_SCOPE = "login_code"  # Google sign-in -> web app: exchanged once for an api token
 
 
 @dataclass(frozen=True)
@@ -80,10 +82,12 @@ async def authenticate(db: AsyncSession, username: str, password: str) -> User |
     return user if verify_password(user.password_hash, password) else None
 
 
-async def issue_token(db: AsyncSession, user_id: UUID, scope: str = API_SCOPE) -> str:
+async def issue_token(
+    db: AsyncSession, user_id: UUID, scope: str = API_SCOPE, ttl: timedelta | None = None
+) -> str:
     """A new login token for this user (commits); only its SHA-256 is stored."""
     token, digest = new_token()
-    ttl = timedelta(hours=get_settings().session_ttl_hours)
+    ttl = ttl or timedelta(hours=get_settings().session_ttl_hours)
     db.add(
         AuthToken(
             user_id=user_id, token_hash=digest, scope=scope, expires_at=datetime.now(UTC) + ttl
@@ -105,6 +109,22 @@ async def token_user(db: AsyncSession, token: str, scope: str) -> User | None:
         )
     )
     return row.scalar_one_or_none()
+
+
+async def take_token(db: AsyncSession, token: str, scope: str) -> UUID | None:
+    """Use up a one-time token (LOGIN_CODE_SCOPE): delete it and return its user, or
+    None if it is unknown, expired or already used. Commits."""
+    user_id = await db.scalar(
+        delete(AuthToken)
+        .where(
+            AuthToken.token_hash == hash_token(token),
+            AuthToken.scope == scope,
+            AuthToken.expires_at > datetime.now(UTC),
+        )
+        .returning(AuthToken.user_id)
+    )
+    await db.commit()
+    return user_id
 
 
 async def current_identity(

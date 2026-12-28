@@ -63,13 +63,31 @@ class User(Base):
     # May add and use their own MCP servers when access_control is on (see PolicyGate).
     can_add_mcp_servers: Mapped[bool] = mapped_column(server_default=text("false"))
     model: Mapped[str | None] = mapped_column(String(200))  # preferred model id, or default
+    # Google sign-in: a user is found by `google_sub` (Google's stable id), else by a
+    # verified email matching `email` (lowercased), which then links the account.
+    email: Mapped[str | None] = mapped_column(String(254), unique=True)
+    google_sub: Mapped[str | None] = mapped_column(String(255), unique=True)
+    created_at: Mapped[datetime] = _created()
+
+
+class GoogleLoginFlow(Base):
+    """A Google sign-in that was started and not finished, found by the SHA-256 of its
+    `state`. Holds the PKCE verifier, nonce and where to go after, encrypted."""
+
+    __tablename__ = "google_login_flows"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    flow_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created()
 
 
 class AuthToken(Base):
     """Login sessions (multi_user on). Only the token's SHA-256 is stored.
 
-    scope "api": a bearer token from POST /auth/login. "browser": the cookie that
+    scope "api": a bearer token from POST /auth/login. "login_code": a one-time,
+    short-lived code from Google sign-in, exchanged for an api token. "browser": the cookie that
     signs a browser in for the OAuth pages only (api/oauth_pages.py); never accepted
     as API auth."""
 

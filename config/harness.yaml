@@ -17,6 +17,16 @@ login_limits:
   per_ip: 30         # any usernames from one address
   per_user: 100      # one username from anywhere; high, so nobody can lock someone out
 
+# Sign in with Google (multi_user only). Needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET:
+# an OAuth client of type "Web application" whose redirect URI is
+# <PUBLIC_BASE_URL>/auth/google/callback. A Google account signs in to the user whose
+# email an admin set; a first sign-in creates an account only for these Workspace
+# domains (Google's `hd` claim, never just the email's domain) or these addresses.
+google_login:
+  enabled: false
+  allowed_domains: []
+  allowed_emails: []
+
 models:
   # OpenRouter ids are openrouter/<vendor>/<model>, e.g. openrouter/openai/gpt-5.6-terra.
   default: openrouter/anthropic/claude-sonnet-5.5

@@ -34,6 +34,24 @@ Generate `SECRET_KEY` with
 
 Run the tests with `uv run pytest` (needs the database running).
 
+### Web app
+
+The web app is in `frontend/` (React, TypeScript, Vite):
+
+```bash
+cd frontend
+npm install
+npm run dev      # http://localhost:5173/app/, forwards API calls to :8000
+npm run build    # frontend/dist, which the API then serves at http://127.0.0.1:8000/app/
+npm test         # SSE parser and transcript tests
+```
+
+It covers sign-in (password and Google), chats with streamed thinking, text, tool calls
+and results, approvals, stopping a run, reconnecting to a run after a reload, and older
+history. Settings has your default model, API keys (tested before they're saved), MCP
+servers (catalog connections, OAuth, your own servers), skills, and users for admins.
+Set `HARNESS_API` to point `npm run dev` at another API address.
+
 ## Layout
 
 | Path | Diagram box |
@@ -46,6 +64,8 @@ Run the tests with `uv run pytest` (needs the database running).
 | `src/harness/tools/` | Tool registry, MCP loading, local tools |
 | `src/harness/storage/models.py`, `migrations/` | Storage |
 | `config/harness.yaml` | Switches, providers, MCP servers, approval rules |
+| `src/harness/google_login.py`, `api/google_auth.py` | Sign in with Google |
+| `frontend/` | Web UI |
 
 ## Extending
 
@@ -61,6 +81,21 @@ Run the tests with `uv run pytest` (needs the database running).
 
 ## How it behaves
 
+- Sign in with Google (`google_login` in `config/harness.yaml`, `multi_user` only). Create
+  an OAuth client of type "Web application" in Google Cloud with the redirect URI
+  `<PUBLIC_BASE_URL>/auth/google/callback`, and put its id and secret in
+  `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. `GET /auth/providers` says which sign-ins
+  are on. `GET /auth/google/start` sends the browser to Google (PKCE, a one-time `state`
+  and a `nonce`). The callback checks the ID token: Google's signature, issuer, audience,
+  expiry, nonce, and that the email is verified. Then it finds the account by Google's
+  stable id, or by an email an admin set (`POST /admin/users {"email": ...}` or
+  `PATCH /admin/users/{id}`), which links them. A first sign-in creates an account only
+  for a Workspace domain in `allowed_domains` (Google's `hd` claim, not just the address)
+  or an address in `allowed_emails`; anyone else is refused. Users created this way have
+  no password. The browser is sent back to the web app (`FRONTEND_URL`, by default
+  `<PUBLIC_BASE_URL>/app/`) with a one-time code in the URL fragment, which the app
+  trades for an API token with `POST /auth/google/exchange` within 60 seconds. The
+  token never appears in a URL. The OAuth sign-in page for MCP servers offers Google too.
 - Signing in (`POST /auth/login`, and the browser sign-in for OAuth) limits failed attempts
   over `login_limits.window_seconds`: per username and address, per address, and per
   username from anywhere (high, so one client can't lock someone out). Past a limit it
